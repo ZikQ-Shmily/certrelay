@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="robots" content="noindex, nofollow">
+  <title>CertRelay · 证书分发台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <section id="cr-login" aria-labelledby="cr-login-title" hidden>
+      <div class="cr-login-card">
+        <header>
+          <h1 id="cr-login-title">登录 CertRelay</h1>
+          <p>证书分发台</p>
+        </header>
+        <form id="cr-login-form">
+          <label>
+            <span>管理员邮箱</span>
+            <input name="email" type="email" placeholder="输入管理员邮箱" autocomplete="username" autocapitalize="off" spellcheck="false" required maxlength="254">
+          </label>
+          <label>
+            <span>密码</span>
+            <input name="password" type="password" autocomplete="current-password" placeholder="输入密码" required maxlength="1024">
+          </label>
+          <p id="cr-login-feedback" role="status" hidden></p>
+          <button type="submit">登录</button>
+        </form>
+      </div>
+    </section>
+    <p id="cr-init-message" role="status">正在连接 CertRelay…</p>
+<div id="certrelay-preview" aria-label="CertRelay 控制台" hidden>
+  <header class="cr-header">
+    <div class="cr-brand">
+
+      <div><strong>CertRelay</strong><span>证书分发台</span></div>
+    </div>
+    <div class="cr-account">
+      <span class="cr-meta" id="cr-account-name"></span>
+      <button type="button" class="cr-text-button" data-view="account">修改密码</button>
+      <button type="button" class="cr-text-button" id="cr-logout">退出登录</button>
+    </div>
+  </header>
+  <p class="cr-global" id="cr-global" role="status" hidden></p>
+  <div class="cr-job-list" id="cr-jobs" aria-live="polite" hidden></div>
+  <nav class="cr-nav" aria-label="控制台">
+    <button type="button" data-view="certificates" aria-pressed="true">证书管理</button>
+    <button type="button" data-view="issue" aria-pressed="false">证书申请</button>
+    <button type="button" data-view="nodes" aria-pressed="false">节点管理</button>
+    <button type="button" data-view="deploy" aria-pressed="false">分发记录</button>
+    <button type="button" data-view="cloudflare" aria-pressed="false">Cloudflare 设置</button>
+  </nav>
+
+  <section class="cr-page" data-page="certificates" aria-labelledby="cr-certificates-title">
+    <div class="cr-title">
+      <h2 id="cr-certificates-title">已签发证书</h2>
+      <button type="button" class="cr-primary" data-view="issue">申请新证书</button>
+    </div>
+    <fieldset class="cr-segments" id="cr-cert-filters">
+      <legend class="cr-visually-hidden">续期策略筛选</legend>
+      <label><input class="cr-visually-hidden" type="radio" name="cr-cert-filter" value="all" checked><span>全部</span></label>
+      <label><input class="cr-visually-hidden" type="radio" name="cr-cert-filter" value="auto"><span>自动续期</span></label>
+      <label><input class="cr-visually-hidden" type="radio" name="cr-cert-filter" value="manual"><span>手动续期</span></label>
+    </fieldset>
+    <p class="cr-meta" id="cr-certs-feedback" role="status" hidden></p>
+    <div class="cr-cert-list" id="cr-cert-list"></div>
+    <template id="cr-cert-template">
+      <article class="cr-panel cr-cert-card">
+        <div class="cr-cert-header">
+          <h3 data-names></h3>
+          <label class="cr-toggle">
+            <input class="cr-visually-hidden" type="checkbox" data-policy>
+            <span class="cr-toggle-track" aria-hidden="true"></span>
+            <span>自动续期</span>
+          </label>
+        </div>
+        <dl class="cr-cert-facts">
+          <div><dt>到期时间</dt><dd data-expiry></dd></div>
+          <div><dt>上次续期</dt><dd data-renewal></dd></div>
+          <div><dt>当前版本部署</dt><dd data-deployed></dd></div>
+        </dl>
+        <div class="cr-cert-actions">
+          <button type="button" class="cr-text-button" data-records>版本与记录</button>
+          <button type="button" class="cr-secondary" data-distribute>分发到节点</button>
+          <button type="button" class="cr-secondary" data-renew-now>立即续期</button>
+        </div>
+      </article>
+    </template>
+  </section>
+
+  <section class="cr-page" data-page="cloudflare" aria-labelledby="cr-cloudflare-title" hidden>
+    <div class="cr-title">
+      <h2 id="cr-cloudflare-title">Cloudflare 设置</h2>
+      <span class="cr-meta">DNS-01 域名验证</span>
+    </div>
+    <form id="cr-cloudflare-form">
+      <div class="cr-columns cr-cloudflare-columns">
+        <div class="cr-panel">
+          <h3>DNS 配置</h3>
+          <div class="cr-token">
+            <span>API Token <small class="cr-meta">Docker Secret</small></span>
+            <span class="cr-status cr-warn" id="cr-cf-mount">未挂载</span>
+            <code>/run/secrets/cloudflare_dns_api_token</code>
+          </div>
+          <div class="cr-cf-fields">
+            <label class="cr-field">
+              <span>DNS 区域（Zone）</span>
+              <input id="cr-zone" placeholder="example.com" required spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="cr-zone-tip">
+            </label>
+            <span class="cr-meta" id="cr-zone-tip">填写 Cloudflare 托管的 DNS 区域</span>
+            <label class="cr-field">
+              <span>DNS 传播超时（秒）</span>
+              <input id="cr-timeout" type="number" value="120" min="30" max="900" step="1" required>
+            </label>
+          </div>
+        </div>
+        <div class="cr-panel">
+          <h3>连接与权限</h3>
+          <dl class="cr-permissions">
+            <div><dt>API Token</dt><dd id="cr-cf-token-result" class="cr-status">待检测</dd></div>
+            <div><dt>区域读取 <small>Zone Read</small></dt><dd id="cr-cf-zone-result" class="cr-status">待检测</dd></div>
+            <div><dt>DNS 写入 <small>DNS Edit / Write</small></dt><dd class="cr-status">签发时验证</dd></div>
+          </dl>
+          <p class="cr-meta">在 Cloudflare 创建 API Token 时，授予上述两项权限，并将资源范围限定为目标 Zone。</p>
+        </div>
+      </div>
+      <div class="cr-cf-footer">
+        <p class="cr-meta" id="cr-cf-feedback" role="status"></p>
+        <div class="cr-cf-buttons">
+          <button type="button" class="cr-secondary" id="cr-cf-test">测试连接</button>
+          <button type="submit" class="cr-primary" id="cr-cf-save">保存设置</button>
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <section class="cr-page" data-page="issue" aria-labelledby="cr-issue-title" hidden>
+    <div class="cr-title">
+      <h2 id="cr-issue-title">申请证书</h2>
+      <span class="cr-meta">Let’s Encrypt · Cloudflare DNS-01</span>
+    </div>
+    <form id="cr-issue-form">
+      <div class="cr-dns-summary" id="cr-dns-summary">
+        <div>
+          <strong>Cloudflare DNS</strong>
+          <span id="cr-dns-zone" class="cr-meta" aria-live="polite"></span>
+        </div>
+        <button type="button" class="cr-text-button" data-view="cloudflare">管理 DNS 设置</button>
+      </div>
+      <div class="cr-columns">
+        <div class="cr-panel" id="cr-scope">
+          <h3>证书范围</h3>
+          <fieldset class="cr-segments">
+            <legend class="cr-visually-hidden">证书类型</legend>
+            <label><input type="radio" name="cr-type" value="wildcard" checked><span>泛域名</span></label>
+            <label><input type="radio" name="cr-type" value="single"><span>单域名</span></label>
+          </fieldset>
+          <label class="cr-field">
+            <span id="cr-domain-label">基础域名</span>
+            <span class="cr-domain-input"><span id="cr-wildcard-prefix" aria-hidden="true">*.</span><input id="cr-domain" name="domain" placeholder="example.com" required spellcheck="false" autocapitalize="off" autocomplete="off"></span>
+          </label>
+          <label class="cr-toggle" id="cr-root-option">
+            <input class="cr-visually-hidden" id="cr-include-root" type="checkbox" checked>
+            <span class="cr-toggle-track" aria-hidden="true"></span>
+            <span>同时包含基础域名</span>
+          </label>
+          <div class="cr-coverage">
+            <span class="cr-meta">证书包含</span>
+            <code id="cr-covered" aria-live="polite"></code>
+          </div>
+        </div>
+        <div class="cr-panel" id="cr-existing" hidden>
+          <h3>已签发证书</h3>
+          <div class="cr-coverage">
+            <code id="cr-existing-names"></code>
+            <span class="cr-meta" id="cr-existing-version"></span>
+          </div>
+        </div>
+        <div class="cr-panel">
+          <h3 id="cr-targets-title">目标节点</h3>
+          <div class="cr-node-options" id="cr-target-options" role="group" aria-labelledby="cr-targets-title"></div>
+          <template id="cr-target-template">
+            <label class="cr-node-row">
+              <input class="cr-visually-hidden" type="checkbox" name="cr-target">
+              <span class="cr-node-mark" aria-hidden="true"></span>
+              <span><strong></strong><small></small></span>
+              <span class="cr-status"></span>
+            </label>
+          </template>
+          <button type="button" class="cr-text-button" data-view="nodes">管理节点与 SSH 免密</button>
+        </div>
+      </div>
+      <p class="cr-meta cr-feedback" id="cr-issue-feedback" role="status" hidden></p>
+      <div class="cr-actions">
+        <label class="cr-toggle" id="cr-renew-option">
+          <input class="cr-visually-hidden" type="checkbox" id="cr-renew" checked>
+          <span class="cr-toggle-track" aria-hidden="true"></span>
+          <span>自动续期并分发</span>
+        </label>
+        <button type="submit" class="cr-primary" id="cr-submit">申请并分发</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="cr-page" data-page="nodes" aria-labelledby="cr-node-title" hidden>
+    <div class="cr-title">
+      <h2 id="cr-node-title">节点管理</h2>
+      <button type="button" class="cr-primary" id="cr-node-add">新增节点</button>
+    </div>
+    <p class="cr-meta" id="cr-node-feedback" role="status" hidden></p>
+    <div id="cr-node-removal" class="cr-panel cr-removal" hidden>
+      <h3>删除节点</h3>
+      <p id="cr-node-removal-text"></p>
+      <div class="cr-node-buttons">
+        <button type="button" class="cr-secondary" id="cr-node-keep">取消</button>
+        <button type="button" class="cr-danger" id="cr-node-confirm">确认删除</button>
+      </div>
+    </div>
+    <div class="cr-cert-list" id="cr-node-list"></div>
+    <template id="cr-node-template">
+      <article class="cr-panel cr-managed-node">
+        <div class="cr-node-heading">
+          <h3 data-node-name></h3>
+          <div class="cr-node-badges">
+            <span class="cr-status" data-node-enabled></span>
+            <span class="cr-status" data-node-tested></span>
+          </div>
+        </div>
+        <dl class="cr-cert-facts">
+          <div><dt>SSH 目标</dt><dd><code data-node-address></code></dd></div>
+          <div><dt>证书目录</dt><dd><code data-node-directory></code></dd></div>
+          <div><dt>部署方式</dt><dd data-node-mode></dd></div>
+        </dl>
+        <div class="cr-node-card-footer">
+          <span class="cr-meta" data-node-last-check></span>
+          <div class="cr-node-buttons">
+            <button type="button" class="cr-text-button cr-node-delete" data-delete-node>删除</button>
+            <button type="button" class="cr-secondary" data-toggle-node></button>
+            <button type="button" class="cr-secondary" data-test-node>检测连接</button>
+            <button type="button" class="cr-secondary" data-edit>编辑</button>
+          </div>
+        </div>
+      </article>
+    </template>
+    <form id="cr-node-form" hidden>
+      <div class="cr-columns cr-node-editor">
+        <div class="cr-panel">
+          <h3>SSH 与部署</h3>
+          <div class="cr-node-fields">
+            <label class="cr-field cr-node-wide"><span>节点名称</span><input name="name" placeholder="edge-04" required maxlength="64"></label>
+            <label class="cr-field cr-node-host"><span>节点地址</span><input name="host" placeholder="edge-04.example.com 或 IP 地址" required autocapitalize="off" spellcheck="false"></label>
+            <label class="cr-field"><span>SSH 端口</span><input type="number" value="22" name="port" min="1" max="65535" required></label>
+            <label class="cr-field"><span>部署用户</span><input value="deploy" name="username" required></label>
+            <label class="cr-field"><span>部署方式</span><select name="mode"><option value="files">仅写入文件</option><option value="nginx">写入后重载 Nginx</option></select></label>
+            <label class="cr-field cr-node-wide"><span>证书目录</span><input name="directory" placeholder="/srv/tls/example" required></label>
+            <label class="cr-field cr-node-wide"><span>SSH 主机指纹</span><input name="fingerprint" required placeholder="SHA256:…" spellcheck="false" aria-describedby="cr-node-fingerprint-tip"></label>
+            <span class="cr-meta cr-node-wide" id="cr-node-fingerprint-tip">从节点控制台核对后填写，连接检测需要该指纹。</span>
+          </div>
+        </div>
+        <div class="cr-panel">
+          <h3>SSH 免密接入</h3>
+          <ol class="cr-steps">
+            <li>在节点的部署用户下添加管理机公钥。
+              <code id="cr-ssh-public-key">管理机公钥尚未配置</code>
+              <code>~/.ssh/authorized_keys</code>
+            </li>
+            <li>从节点控制台核对 SSH 主机指纹。</li>
+            <li>授予部署用户证书目录写权限。选择 Nginx 时，还需配置重载权限。</li>
+          </ol>
+          <button type="button" class="cr-text-button" id="cr-copy-ssh" disabled>复制管理机公钥</button>
+        </div>
+      </div>
+      <div class="cr-cf-footer">
+        <p class="cr-meta" id="cr-node-check" role="status"></p>
+        <div class="cr-node-buttons">
+          <button type="button" class="cr-secondary" id="cr-node-cancel">返回清单</button>
+          <button type="button" class="cr-secondary" id="cr-node-test">检测连接</button>
+          <button type="submit" class="cr-primary" id="cr-node-save">保存节点</button>
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <section class="cr-page" data-page="deploy" aria-labelledby="cr-deploy-title" hidden>
+    <div class="cr-title">
+      <h2 id="cr-deploy-title">版本与分发记录</h2>
+      <span class="cr-meta" id="cr-version"></span>
+    </div>
+    <div class="cr-history-fields" id="cr-history-fields" hidden>
+      <label class="cr-field"><span>证书</span><select id="cr-history-certificate"></select></label>
+      <label class="cr-field"><span>版本</span><select id="cr-history-version"></select></label>
+    </div>
+    <p class="cr-meta cr-feedback" id="cr-release-feedback" role="status" hidden></p>
+    <div class="cr-panel" id="cr-release-panel" hidden>
+      <div class="cr-release" aria-live="polite">
+        <div>
+          <span class="cr-status cr-ok">签发成功</span>
+          <code id="cr-release-domain"></code>
+          <span class="cr-meta" id="cr-release-event"></span>
+          <span class="cr-meta" id="cr-renew-status">已启用自动续期</span>
+        </div>
+        <div>
+          <strong id="cr-deploy-total"></strong>
+          <button type="button" class="cr-primary" id="cr-deploy-existing">分发到节点</button>
+        </div>
+      </div>
+      <div id="cr-result-rows" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <section class="cr-page" data-page="account" aria-labelledby="cr-password-title" hidden>
+    <div class="cr-title"><h2 id="cr-password-title">修改密码</h2></div>
+    <form id="cr-password-form" class="cr-password-form">
+      <label class="cr-field">
+        <span>当前密码</span><input name="currentPassword" type="password" autocomplete="current-password" required maxlength="1024">
+      </label>
+      <label class="cr-field">
+        <span>新密码</span><input name="newPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="1024" aria-describedby="cr-password-tip">
+      </label>
+      <span class="cr-meta" id="cr-password-tip">至少 12 个字符</span>
+      <label class="cr-field">
+        <span>确认新密码</span><input name="confirmation" type="password" autocomplete="new-password" required minlength="12" maxlength="1024">
+      </label>
+      <p class="cr-meta cr-feedback" id="cr-password-feedback" role="status" hidden></p>
+      <button type="submit" class="cr-primary">保存新密码</button>
+    </form>
+  </section>
+</div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,679 @@
+"use strict";
+
+const get = (id) => document.getElementById("cr-" + id);
+const root = document.getElementById("certrelay-preview");
+const navigation = root.querySelector(".cr-nav");
+const issueForm = get("issue-form");
+const nodeForm = get("node-form");
+const loginForm = get("login-form");
+const passwordForm = get("password-form");
+const nodeFields = ["name", "host", "port", "username", "directory", "mode", "fingerprint"];
+const namesOf = (certificate) => certificate.names.join(", ");
+const currentVersion = (certificate) => certificate?.versions?.at(-1);
+const modeNames = { files: "仅写入文件", nginx: "写入后重载 Nginx" };
+const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+
+let state = { cloudflare: {}, nodes: [], certificates: [], jobs: [] };
+let page = "certificates";
+let authenticated = false;
+let timer;
+let stateRequest = 0;
+let stateApplied = 0;
+let activeOperations = 0;
+let existingCertificateID;
+let selectedCertificateID;
+let selectedVersionNumber;
+let editingNodeID;
+let removingNodeID;
+let issueTargets = new Set();
+
+function feedback(element, text = "", isError = false) {
+  element.textContent = text;
+  element.dataset.error = String(isError);
+  element.hidden = !text;
+}
+
+function formatDate(value) {
+  const time = new Date(value);
+  return value && !Number.isNaN(time.getTime()) ? dateFormat.format(time) : "—";
+}
+
+function getCertificate(id) {
+  return state.certificates.find((certificate) => certificate.id === id);
+}
+
+function getNode(id) {
+  return state.nodes.find((node) => node.id === id);
+}
+
+function nodePath(id) {
+  return "/api/nodes/" + encodeURIComponent(id);
+}
+
+function certificatePath(id) {
+  return "/api/certificates/" + encodeURIComponent(id);
+}
+
+function showLogin(message = "", isError = false) {
+  authenticated = false;
+  stateApplied = ++stateRequest;
+  state = { cloudflare: {}, nodes: [], certificates: [], jobs: [] };
+  clearTimeout(timer);
+  existingCertificateID = undefined;
+  selectedCertificateID = undefined;
+  selectedVersionNumber = undefined;
+  editingNodeID = undefined;
+  removingNodeID = undefined;
+  issueTargets = new Set();
+  get("init-message").hidden = true;
+  root.hidden = true;
+  get("login").hidden = false;
+  loginForm.elements.namedItem("password").value = "";
+  passwordForm.reset();
+  issueForm.reset();
+  nodeForm.reset();
+  for (const name of ["node-list", "cert-list", "target-options", "result-rows", "history-certificate", "history-version", "jobs"]) {
+    get(name).replaceChildren();
+  }
+  feedback(get("login-feedback"), message, isError);
+}
+
+async function request(path, method = "GET", body) {
+  const options = { method, credentials: "same-origin", headers: { Accept: "application/json" } };
+  if (body !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  let data = {};
+  try {
+    data = await response.json();
+  } catch (error) {
+    if (response.ok && response.status !== 204) throw error;
+  }
+  if (!response.ok) {
+    if (response.status === 401 && !["/api/login", "/api/password", "/api/session"].includes(path)) {
+      showLogin("登录已失效，请重新登录。", true);
+    }
+    throw new Error(data.error || "请求失败（" + response.status + "）");
+  }
+  return data;
+}
+
+async function action(button, work, output = get("global")) {
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  activeOperations++;
+  try {
+    feedback(output);
+    await work();
+  } catch (error) {
+    feedback(output, error.message || "操作失败，请稍后再试。", true);
+  } finally {
+    activeOperations--;
+    if (button) button.disabled = false;
+    if (button === get("submit")) updateIssueForm();
+  }
+}
+
+function scheduleRefresh() {
+  clearTimeout(timer);
+  if (!authenticated) return;
+  const working = state.jobs.some((job) => job.status === "running");
+  timer = setTimeout(async () => {
+    try {
+      if (!activeOperations) await refreshState();
+    } catch (error) {
+      if (authenticated) feedback(get("global"), error.message, true);
+    } finally {
+      scheduleRefresh();
+    }
+  }, working ? 2000 : 12000);
+}
+
+async function refreshState() {
+  const sequence = ++stateRequest;
+  const data = await request("/api/state");
+  if (!authenticated || sequence < stateApplied) return;
+  stateApplied = sequence;
+  const previous = state;
+  state = {
+    cloudflare: data.cloudflare || {},
+    sshPublicKey: data.sshPublicKey || "",
+    nodes: data.nodes || [],
+    certificates: data.certificates || [],
+    jobs: data.jobs || []
+  };
+  const relevant = {
+    certificates: ["certificates"],
+    nodes: ["nodes", "sshPublicKey"],
+    deploy: ["certificates", "nodes"],
+    issue: ["nodes", "cloudflare"],
+    cloudflare: ["cloudflare"]
+  };
+  const changed = (field) => JSON.stringify(state[field]) !== JSON.stringify(previous[field]);
+  if (relevant[page]?.some(changed)) renderPage();
+  if (changed("jobs")) renderJobs();
+  scheduleRefresh();
+}
+
+async function showConsole(session) {
+  authenticated = true;
+  get("account-name").textContent = session.email || "";
+  get("login").hidden = true;
+  get("init-message").hidden = true;
+  root.hidden = false;
+  closeNodeEditor();
+  setIssueMode();
+  choosePage("certificates");
+  await refreshState();
+}
+
+function choosePage(view) {
+  page = view;
+  for (const section of root.querySelectorAll("[data-page]")) {
+    section.hidden = section.dataset.page !== view;
+  }
+  for (const button of navigation.querySelectorAll("[data-view]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.view === view));
+  }
+  if (view === "cloudflare") {
+    get("zone").value = state.cloudflare.zone || "";
+    get("timeout").value = state.cloudflare.timeout || 120;
+    resetCFCheck();
+  }
+  feedback(get("global"));
+  renderPage();
+}
+
+function renderPage() {
+  if (page === "certificates") renderCertificates();
+  if (page === "nodes" && nodeForm.hidden) renderNodes();
+  if (page === "deploy") renderRelease();
+  if (page === "issue") renderTargets();
+  if (page === "cloudflare") renderCloudflare();
+}
+
+function renderJobs() {
+  const container = get("jobs");
+  const visibleJobs = state.jobs.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 3);
+  container.hidden = !visibleJobs.length;
+  container.replaceChildren(...visibleJobs.map((job) => {
+    const item = document.createElement("div");
+    item.className = "cr-job";
+    const labels = { running: "进行中", success: "已完成", failed: "失败" };
+    const status = makeBadge(labels[job.status] || job.status, job.status === "failed" ? "warn" : "ok");
+    const detail = document.createElement("span");
+    detail.textContent = job.message || job.kind;
+    item.append(status, detail);
+    if (getCertificate(job.certificateId)) {
+      const view = document.createElement("button");
+      view.type = "button";
+      view.className = "cr-text-button";
+      view.textContent = "查看版本记录";
+      view.addEventListener("click", () => showRelease(job.certificateId));
+      item.append(" · ", view);
+    }
+    return item;
+  }));
+}
+
+function makeBadge(value, mood) {
+  const badge = document.createElement("span");
+  setBadge(badge, value, mood);
+  return badge;
+}
+
+function setBadge(element, value, mood) {
+  element.className = "cr-status" + (mood ? " cr-" + mood : "");
+  element.textContent = value;
+}
+
+function cloneTemplate(id) {
+  return get(id).content.firstElementChild.cloneNode(true);
+}
+
+function renderList(container, rows, emptyText) {
+  if (!rows.length) {
+    const empty = document.createElement("p");
+    empty.className = "cr-meta";
+    empty.textContent = emptyText;
+    rows.push(empty);
+  }
+  container.replaceChildren(...rows);
+}
+
+function deploymentCount(version) {
+  const results = version?.results || [];
+  return results.filter((result) => result.status === "deployed").length + " / " + results.length + " 台已部署";
+}
+
+function renderCertificates() {
+  const filter = get("cert-filters").querySelector(":checked").value;
+  const certificates = state.certificates.filter((certificate) =>
+    filter === "all" || certificate.renew === (filter === "auto"));
+  const rows = certificates.map((certificate) => {
+    const card = cloneTemplate("cert-template");
+    const field = (name) => card.querySelector("[data-" + name + "]");
+    const version = currentVersion(certificate);
+    const lastRenewal = certificate.versions.slice().reverse().find((item) => item.event !== "首次签发");
+    field("names").textContent = namesOf(certificate);
+    field("expiry").textContent = formatDate(version?.expiresAt);
+    field("renewal").textContent = lastRenewal
+      ? lastRenewal.event + " · " + formatDate(lastRenewal.issuedAt) : "尚未续期";
+    field("deployed").textContent = !version ? "等待签发" : "v" + version.version + " · " +
+      (version.results?.length ? deploymentCount(version) : "未分发");
+
+    const policy = field("policy");
+    policy.checked = certificate.renew;
+    policy.dataset.policy = certificate.id;
+    policy.setAttribute("aria-label", namesOf(certificate) + " 自动续期");
+    policy.addEventListener("change", () => action(policy, async () => {
+      try {
+        await request(certificatePath(certificate.id), "PATCH", { renew: policy.checked });
+      } catch (error) {
+        policy.checked = certificate.renew;
+        throw error;
+      }
+      await refreshState();
+      feedback(get("certs-feedback"), policy.checked ? "已开启自动续期。" : "已切换为手动续期。");
+      (Array.from(get("cert-list").querySelectorAll("[data-policy]")).find((input) => input.dataset.policy === certificate.id)
+        || get("cert-filters").querySelector(":checked")).focus();
+    }, get("certs-feedback")));
+
+    field("records").disabled = !version;
+    field("records").addEventListener("click", () => showRelease(certificate.id));
+    field("distribute").disabled = !version;
+    field("distribute").addEventListener("click", () => openDistribution(certificate));
+    const renew = field("renew-now");
+    renew.disabled = !version;
+    renew.addEventListener("click", () => action(renew, async () => {
+      await request(certificatePath(certificate.id) + "/renew", "POST", {});
+      await refreshState();
+      feedback(get("certs-feedback"), "续期任务已提交。");
+    }, get("certs-feedback")));
+    return card;
+  });
+  renderList(get("cert-list"), rows, filter === "all" ? "暂无证书。可申请一张新证书。" : "暂无符合此续期策略的证书。");
+}
+
+function nodeAddress(node) {
+  const host = node.host.includes(":") && !node.host.startsWith("[") ? "[" + node.host + "]" : node.host;
+  return node.username + "@" + host + ":" + node.port;
+}
+
+function nodeAvailable(node) {
+  return Boolean(node?.enabled && node?.check?.ok);
+}
+
+function renderNodes() {
+  const rows = state.nodes.map((node) => {
+    const card = cloneTemplate("node-template");
+    const field = (name) => card.querySelector("[data-" + name + "]");
+    field("node-name").textContent = node.name;
+    setBadge(field("node-enabled"), node.enabled ? "已启用" : "已停用", node.enabled ? "" : "warn");
+    setBadge(field("node-tested"), node.check ? node.check.ok ? "连接可用" : "检测未通过" : "待检测",
+      node.check?.ok ? "ok" : "warn");
+    field("node-address").textContent = nodeAddress(node);
+    field("node-directory").textContent = node.directory;
+    field("node-mode").textContent = modeNames[node.mode];
+    field("node-last-check").textContent = node.check ? "上次检测 " + formatDate(node.check.at) : "尚未检测";
+    field("edit").addEventListener("click", () => openNodeEditor(node.id));
+    field("delete-node").addEventListener("click", () => removePrompt(node));
+    const toggle = field("toggle-node");
+    toggle.textContent = node.enabled ? "停用" : "启用";
+    toggle.addEventListener("click", () => action(toggle, async () => {
+      await request(nodePath(node.id), "PUT", { ...nodePayload(node), enabled: !node.enabled });
+      await refreshState();
+      feedback(get("node-feedback"), node.name + (node.enabled ? " 已停用。" : " 已启用。"));
+    }, get("node-feedback")));
+    const check = field("test-node");
+    check.addEventListener("click", () => runNodeCheck(check, node.id, get("node-feedback")));
+    return card;
+  });
+  renderList(get("node-list"), rows, "暂无节点。新增节点后即可配置 SSH 免密分发。");
+}
+
+function nodePayload(node) {
+  return Object.fromEntries(nodeFields.map((field) => [field, node[field]]));
+}
+
+function openNodeEditor(id) {
+  closeRemoval();
+  editingNodeID = id;
+  nodeForm.reset();
+  const node = getNode(id);
+  if (node) {
+    for (const field of nodeFields) {
+      nodeForm.elements.namedItem(field).value = node[field];
+    }
+  }
+  get("node-title").textContent = node ? "编辑节点" : "新增节点";
+  get("node-add").hidden = true;
+  get("node-list").hidden = true;
+  nodeForm.hidden = false;
+  get("node-test").disabled = !node;
+  get("ssh-public-key").textContent = state.sshPublicKey || "管理机公钥尚未配置";
+  get("copy-ssh").disabled = !state.sshPublicKey || !navigator.clipboard;
+  feedback(get("node-check"), node?.check?.message || (node ? "" : "保存节点后可进行 SSH 连接检测。"), node?.check?.ok === false);
+  nodeForm.elements.namedItem("name").focus();
+}
+
+function closeNodeEditor() {
+  editingNodeID = undefined;
+  get("node-add").hidden = false;
+  get("node-list").hidden = false;
+  nodeForm.hidden = true;
+  get("node-title").textContent = "节点管理";
+  closeRemoval();
+}
+
+function removePrompt(node) {
+  removingNodeID = node.id;
+  const count = state.certificates.filter((certificate) => certificate.targets?.includes(node.id)).length;
+  get("node-removal-text").textContent = "删除「" + node.name + "」后，" +
+    (count ? count + " 张相关证书将跳过此节点。" : "此节点将从分发目标移除。") + "历史分发记录仍可查看。";
+  get("node-removal").hidden = false;
+  get("node-keep").focus();
+}
+
+function closeRemoval() {
+  removingNodeID = undefined;
+  get("node-removal").hidden = true;
+}
+
+async function runNodeCheck(button, id, output) {
+  return action(button, async () => {
+    try {
+      const result = await request(nodePath(id) + "/check", "POST", {});
+      feedback(output, result.message || (result.ok ? "SSH 连接检测通过。" : "SSH 连接检测未通过。"), !result.ok);
+    } finally {
+      await refreshState();
+    }
+  }, output);
+}
+
+function selectedTargets() {
+  return Array.from(issueForm.querySelectorAll("[name=cr-target]:checked:not(:disabled)"), (input) => input.value);
+}
+
+function renderTargets() {
+  const rows = state.nodes.map((node) => {
+    const row = cloneTemplate("target-template");
+    const input = row.querySelector("input");
+    const available = nodeAvailable(node);
+    input.value = node.id;
+    input.disabled = !available;
+    input.checked = available && issueTargets.has(node.id);
+    row.querySelector("strong").textContent = node.name;
+    row.querySelector("small").textContent = modeNames[node.mode];
+    setBadge(row.querySelector(".cr-status"), available ? "免密可用" : node.enabled ? "待通过检测" : "已停用",
+      available ? "ok" : "warn");
+    return row;
+  });
+  renderList(get("target-options"), rows, "暂无节点。可以先申请证书，稍后再分发。");
+  updateIssueForm();
+}
+
+function normalizedDomain(value) {
+  return value.trim().toLowerCase().replace(/\.$/, "");
+}
+
+function wildcardSelected() {
+  return issueForm.querySelector("[name=cr-type]:checked").value === "wildcard";
+}
+
+function updateIssueForm() {
+  const deploying = Boolean(existingCertificateID);
+  const wildcard = wildcardSelected();
+  const domain = normalizedDomain(get("domain").value);
+  const zone = state.cloudflare.zone;
+  const mismatch = Boolean(domain && zone && domain !== zone && !domain.endsWith("." + zone));
+  get("domain-label").textContent = wildcard ? "基础域名" : "域名";
+  get("wildcard-prefix").hidden = !wildcard;
+  get("root-option").hidden = !wildcard;
+  get("covered").textContent = !domain ? "—" : wildcard
+    ? "*." + domain + (get("include-root").checked ? ", " + domain : "") : domain;
+  get("dns-zone").textContent = !state.cloudflare.configured ? "请先保存 Cloudflare 区域并配置 API Token"
+    : mismatch ? "当前区域 " + zone + " 未覆盖此域名" : "区域 " + zone;
+  get("dns-zone").dataset.error = String(mismatch || !state.cloudflare.configured);
+  get("submit").disabled = deploying ? !selectedTargets().length : mismatch || !state.cloudflare.configured;
+  get("submit").textContent = deploying ? "分发证书" : selectedTargets().length ? "申请并分发" : "申请证书";
+  const title = issueForm.closest("section").querySelector(".cr-title .cr-meta");
+  title.textContent = state.cloudflare.staging ? "Let’s Encrypt 测试环境 · Cloudflare DNS-01" : "Let’s Encrypt · Cloudflare DNS-01";
+}
+
+function setIssueMode(certificate) {
+  existingCertificateID = certificate?.id;
+  issueTargets = new Set(certificate?.targets || []);
+  const distributing = Boolean(certificate);
+  get("issue-title").textContent = distributing ? "分发已有证书" : "申请证书";
+  get("scope").hidden = distributing;
+  get("existing").hidden = !distributing;
+  get("dns-summary").hidden = distributing;
+  get("renew-option").hidden = distributing;
+  get("existing-names").textContent = distributing ? namesOf(certificate) : "";
+  get("existing-version").textContent = distributing ? "证书版本 v" + currentVersion(certificate).version : "";
+  get("domain").disabled = distributing;
+  feedback(get("issue-feedback"));
+}
+
+function openDistribution(certificate) {
+  setIssueMode(certificate);
+  choosePage("issue");
+}
+
+function showRelease(id) {
+  selectedCertificateID = id;
+  selectedVersionNumber = undefined;
+  choosePage("deploy");
+}
+
+function updateOptions(select, options, value) {
+  const before = Array.from(select.options, (option) => [option.text, option.value]);
+  if (JSON.stringify(before) !== JSON.stringify(options.map(([label, key]) => [label, String(key)]))) {
+    select.replaceChildren(...options.map(([label, key]) => new Option(label, key)));
+  }
+  select.value = value;
+}
+
+function renderRelease() {
+  const available = state.certificates.filter((certificate) => currentVersion(certificate));
+  const selected = available.find((certificate) => certificate.id === selectedCertificateID) || available[0];
+  get("history-fields").hidden = !selected;
+  get("release-panel").hidden = !selected;
+  if (!selected) {
+    feedback(get("release-feedback"), "暂无证书版本或分发记录。");
+    return;
+  }
+  if (get("release-feedback").dataset.error !== "true") feedback(get("release-feedback"));
+  selectedCertificateID = selected.id;
+  const latest = currentVersion(selected);
+  const version = selected.versions.find((item) => item.version === selectedVersionNumber) || latest;
+  const isLatest = version === latest;
+  updateOptions(get("history-certificate"), available.map((certificate) => [namesOf(certificate), certificate.id]), selected.id);
+  updateOptions(get("history-version"), selected.versions.slice().reverse().map((item) => ["v" + item.version + " · " + item.event, item.version]), version.version);
+  get("version").textContent = "证书版本 v" + version.version;
+  get("release-domain").textContent = namesOf(selected);
+  get("release-event").textContent = version.event + " · " + formatDate(version.issuedAt);
+  get("renew-status").textContent = selected.renew ? "已启用自动续期" : "手动续期";
+  get("deploy-total").textContent = version.results?.length ? deploymentCount(version) : "尚未分发";
+  get("deploy-existing").hidden = !isLatest;
+  const statuses = { deployed: "已部署", failed: "失败", skipped: "已跳过", pending: "待处理" };
+  const rows = (version.results || []).map((result) => {
+    const row = document.createElement("div");
+    row.className = "cr-result-row";
+    const description = document.createElement("div");
+    const name = document.createElement("strong");
+    name.textContent = result.name || result.node;
+    const address = document.createElement("small");
+    address.textContent = result.address;
+    const detail = document.createElement("small");
+    detail.textContent = result.detail;
+    description.append(name, address, detail);
+    const controls = document.createElement("div");
+    controls.className = "cr-result-actions";
+    controls.append(makeBadge(statuses[result.status] || result.status, result.status === "deployed" ? "ok" : "warn"));
+    if (isLatest && ["failed", "skipped"].includes(result.status) && nodeAvailable(getNode(result.node))) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "cr-text-button";
+      retry.textContent = "重试当前版本";
+      retry.addEventListener("click", () => action(retry, async () => {
+        await request(certificatePath(selected.id) + "/deploy", "POST", { targets: [result.node] });
+        await refreshState();
+      }, get("release-feedback")));
+      controls.append(retry);
+    }
+    row.append(description, controls);
+    return row;
+  });
+  get("result-rows").replaceChildren(...rows);
+}
+
+function resetCFCheck() {
+  setBadge(get("cf-token-result"), "待检测");
+  setBadge(get("cf-zone-result"), "待检测");
+  feedback(get("cf-feedback"));
+}
+
+function renderCloudflare() {
+  const configured = state.cloudflare.tokenConfigured;
+  setBadge(get("cf-mount"), configured ? "已挂载" : "未挂载", configured ? "ok" : "warn");
+  get("cf-test").disabled = !configured;
+}
+
+root.addEventListener("click", (event) => {
+  const view = event.target.closest("button[data-view]")?.dataset.view;
+  if (!view) return;
+  if (view === "issue") setIssueMode();
+  choosePage(view);
+});
+get("cert-filters").addEventListener("change", renderCertificates);
+get("history-certificate").addEventListener("change", (event) => showRelease(event.target.value));
+get("history-version").addEventListener("change", (event) => {
+  selectedVersionNumber = Number(event.target.value);
+  renderRelease();
+});
+get("deploy-existing").addEventListener("click", () => openDistribution(getCertificate(selectedCertificateID)));
+
+issueForm.addEventListener("input", (event) => {
+  if (event.target.name === "cr-target") issueTargets = new Set(selectedTargets());
+  updateIssueForm();
+});
+issueForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  action(get("submit"), async () => {
+    const targets = selectedTargets();
+    const deploying = existingCertificateID;
+    const result = deploying ? await request(certificatePath(deploying) + "/deploy", "POST", { targets })
+      : await request("/api/certificates", "POST", {
+        domain: normalizedDomain(get("domain").value),
+        wildcard: wildcardSelected(),
+        includeRoot: wildcardSelected() && get("include-root").checked,
+        renew: get("renew").checked,
+        targets
+      });
+    await refreshState();
+    if (deploying || getCertificate(result.certificateId)) {
+      showRelease(deploying || result.certificateId);
+    } else {
+      feedback(get("issue-feedback"), "签发任务已提交，签发成功后可在证书管理查看。");
+    }
+  }, get("issue-feedback"));
+});
+
+get("node-add").addEventListener("click", () => openNodeEditor());
+get("node-cancel").addEventListener("click", () => {
+  closeNodeEditor();
+  renderNodes();
+  get("node-add").focus();
+});
+get("node-keep").addEventListener("click", closeRemoval);
+get("node-confirm").addEventListener("click", () => action(get("node-confirm"), async () => {
+  if (!removingNodeID) return;
+  const node = getNode(removingNodeID);
+  await request(nodePath(removingNodeID), "DELETE", {});
+  closeRemoval();
+  await refreshState();
+  feedback(get("node-feedback"), node.name + " 已删除。");
+  get("node-add").focus();
+}, get("node-feedback")));
+get("copy-ssh").addEventListener("click", () => action(get("copy-ssh"), async () => {
+  await navigator.clipboard.writeText(state.sshPublicKey);
+  feedback(get("node-check"), "管理机公钥已复制。");
+}, get("node-check")));
+nodeForm.addEventListener("input", () => {
+  get("node-test").disabled = true;
+  feedback(get("node-check"), "保存变更后可重新检测连接。");
+});
+get("node-test").addEventListener("click", () => runNodeCheck(get("node-test"), editingNodeID, get("node-check")));
+nodeForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  action(get("node-save"), async () => {
+    const fields = Object.fromEntries(new FormData(nodeForm));
+    const draft = {};
+    for (const name of nodeFields) draft[name] = fields[name].trim();
+    draft.port = Number(draft.port);
+    await request(editingNodeID ? nodePath(editingNodeID) : "/api/nodes", editingNodeID ? "PUT" : "POST", draft);
+    closeNodeEditor();
+    await refreshState();
+    feedback(get("node-feedback"), draft.name + " 已保存。");
+    get("node-add").focus();
+  }, get("node-check"));
+});
+
+get("cloudflare-form").addEventListener("input", resetCFCheck);
+get("cloudflare-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  action(get("cf-save"), async () => {
+    await request("/api/cloudflare", "PUT", {
+      zone: normalizedDomain(get("zone").value),
+      timeout: get("timeout").valueAsNumber
+    });
+    await refreshState();
+    feedback(get("cf-feedback"), "Cloudflare DNS 设置已保存。");
+  }, get("cf-feedback"));
+});
+get("cf-test").addEventListener("click", () => {
+  if (!get("zone").reportValidity()) return;
+  action(get("cf-test"), async () => {
+    const test = await request("/api/cloudflare/check", "POST", { zone: normalizedDomain(get("zone").value) });
+    setBadge(get("cf-token-result"), test.ok ? "可用" : "待确认", test.ok ? "ok" : "warn");
+    setBadge(get("cf-zone-result"), test.ok ? "可读取" : "待确认", test.ok ? "ok" : "warn");
+    feedback(get("cf-feedback"), test.message || "连接检测完成。", !test.ok);
+  }, get("cf-feedback"));
+});
+
+loginForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  action(loginForm.querySelector("button"), async () => {
+    const { email, password } = Object.fromEntries(new FormData(loginForm));
+    try {
+      await request("/api/login", "POST", { email: email.trim(), password });
+      const session = await request("/api/session");
+      if (!session.authenticated) throw new Error("无法建立会话，请重新登录。");
+      await showConsole(session);
+    } finally {
+      loginForm.elements.namedItem("password").value = "";
+    }
+  }, get("login-feedback"));
+});
+get("logout").addEventListener("click", () => action(get("logout"), async () => {
+  await request("/api/logout", "POST", {});
+  showLogin("已退出登录。");
+}));
+passwordForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  action(passwordForm.querySelector("button"), async () => {
+    const { currentPassword, newPassword, confirmation } = Object.fromEntries(new FormData(passwordForm));
+    if (newPassword !== confirmation) throw new Error("两次输入的新密码不一致。");
+    await request("/api/password", "POST", { currentPassword, newPassword });
+    showLogin("密码已修改，请使用新密码登录。");
+  }, get("password-feedback"));
+});
+
+request("/api/session").then((session) => {
+  if (session.authenticated) return showConsole(session);
+  showLogin();
+}).catch((error) => showLogin(error.message, true));
