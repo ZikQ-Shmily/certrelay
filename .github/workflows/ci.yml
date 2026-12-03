@@ -1,0 +1,67 @@
+name: CI & Container
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: node --check web/app.js
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: docker build --tag certrelay:ci .
+      - name: Docker smoke test
+        run: |
+          docker run -d --name certrelay-ci -p 127.0.0.1::8080 --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -e CERTRELAY_ADMIN_EMAIL=ci@example.com -e CERTRELAY_ADMIN_PASSWORD=ci-only-example-password \
+            -e CERTRELAY_SECURE_COOKIE=false certrelay:ci
+          trap 'docker logs certrelay-ci; docker rm -f -v certrelay-ci' EXIT
+          endpoint=$(docker port certrelay-ci 8080/tcp)
+          curl -fsS --retry 12 --retry-connrefused "http://$endpoint/healthz"
+          curl -fsS "http://$endpoint/" | grep -q CertRelay
+
+  publish:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: registry
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - id: metadata
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.registry.outputs.image }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=tag
+            type=sha,format=long
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
