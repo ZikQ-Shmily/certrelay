@@ -4,31 +4,71 @@
 
 ## Docker 部署
 
-准备 Docker Engine、Compose v2 和 HTTPS 反向代理。在管理机准备本仓库的 `compose.yaml` 和 `.env.example`。
+在 Linux 管理机安装 Docker Engine 和 Compose v2。公开镜像 `ghcr.io/zikq-shmily/certrelay:latest` 支持 AMD64 和 ARM64，可直接拉取。
+
+### 1. 准备 Compose 和 `.env`
+
+首次部署时，在管理机创建部署目录并下载配置。拉取或启动镜像不会生成 `.env` 或 `.env.example`。Compose 会在启动时读取部署目录里的 `.env`。
 
 ```sh
-cp .env.example .env
-install -d -m 0700 secrets
+mkdir -p certrelay
+cd certrelay
+curl -fsSL https://raw.githubusercontent.com/ZikQ-Shmily/certrelay/main/compose.yaml -o compose.yaml
+curl -fsSL https://raw.githubusercontent.com/ZikQ-Shmily/certrelay/main/.env.example -o .env.example
+test -e .env || install -m 0600 .env.example .env
 ```
 
-1. 在 `.env` 中设置管理员邮箱。ACME 联系邮箱默认使用管理员邮箱，也可单独设置 `CERTRELAY_ACME_EMAIL`。
-2. 在管理机创建 `secrets/admin_password` 和 `secrets/cloudflare_dns_api_token`。管理员初始密码至少 12 字符。Token 授权目标 Cloudflare 区域的 **Zone Read** 和 **DNS Edit / DNS Write**。先体验登录时，Token 文件可留空。
-3. 两个文件应由容器用户 UID 10001 可读，例如在 Linux 管理机执行 `sudo chown 10001:10001 secrets/admin_password secrets/cloudflare_dns_api_token`，再执行 `sudo chmod 0400 secrets/admin_password secrets/cloudflare_dns_api_token`。Compose 使用单文件挂载，权限由宿主机文件决定。
-4. 首次签发前阅读 [Let's Encrypt 服务条款](https://letsencrypt.org/repository/)，接受后在 `.env` 设置 `CERTRELAY_ACME_ACCEPT_TERMS=true`。
-5. 对于私有 GHCR 镜像，先用具备镜像读取权限的账号执行 `docker login ghcr.io`。然后运行 `docker compose pull` 和 `docker compose up -d --wait`。
-6. 反向代理到 `127.0.0.1:8080`，保留访问域名的 `Host` 请求头，并保留 `CERTRELAY_SECURE_COOKIE=true`。仅本机 HTTP 试用时设为 `false`。登录后进入「Cloudflare 设置」，保存 DNS 区域并测试连接。
+### 2. 填写部署配置
 
-镜像以 UID 10001 运行。已有管理员的密码保存在数据卷，重启或更改初始密码文件不会重置。更新前备份 `certrelay-data`，其中包含管理员校验数据、SQLite、ACME 账户、SSH 密钥及证书私钥。管理机的 Cloudflare Token 文件需单独备份或重新生成。
+编辑部署目录下的 `.env`，保持文件权限为 `0600`。`.env` 包含明文凭据，请留在管理机并限制访问。密码含 `$` 或 `#` 时，可以使用 Compose 的单引号写法，例如 `CERTRELAY_ADMIN_PASSWORD='your-password'`。
 
-默认 `CERTRELAY_STAGING=true`，用于测试。测试证书只应分发到测试节点。生产设置 `CERTRELAY_STAGING=false`，重新创建容器后为生产环境配置 DNS 区域和节点；两个环境的 SQLite、ACME 账户和证书文件分别保存。
+| 变量 | 用途 |
+| --- | --- |
+| `CERTRELAY_ADMIN_EMAIL` | 管理员邮箱。 |
+| `CERTRELAY_ADMIN_PASSWORD` | 首次启动使用的管理员密码，至少 12 个字符。 |
+| `CF_DNS_API_TOKEN` | Cloudflare API Token，授权目标 DNS 区域的 **Zone Read** 与 **DNS Edit / DNS Write**。仅体验登录时可留空。 |
+| `CERTRELAY_ACME_EMAIL` | 可选的 ACME 联系邮箱，默认使用管理员邮箱。 |
+| `CERTRELAY_ACME_ACCEPT_TERMS` | 首次签发前阅读并接受 Let's Encrypt 服务条款后设为 `true`。[Let's Encrypt 服务条款](https://letsencrypt.org/repository/) |
+| `CERTRELAY_STAGING` | 默认 `true`，使用测试环境。确认签发流程后设为 `false`，重建容器并配置生产环境的 DNS 区域和节点。两个环境分别存放 SQLite、ACME 账户和证书。 |
+| `CERTRELAY_SECURE_COOKIE` | HTTPS 反向代理使用 `true`。仅通过管理机本地 HTTP 试用时设为 `false`。 |
+
+### 3. 启动和检查
+
+```sh
+docker compose config --quiet
+docker compose pull certrelay
+docker compose up -d --wait certrelay
+docker compose ps certrelay
+```
+
+默认绑定管理机的 `127.0.0.1:8080`。HTTPS 反向代理指向该地址并保留原始 `Host` 请求头。需要将管理机监听端口改为 `8989` 时，把 `compose.yaml` 的端口映射改为 `127.0.0.1:8989:8080`，同时调整反向代理。登录后打开「Cloudflare 设置」，保存 DNS 区域并测试连接。
+
+查看容器日志可运行 `docker compose logs --tail=100 certrelay`。证书签发、续期和分发任务可在控制台的「操作日志」查看。
+
+### 4. 更新与迁移
+
+在原 Compose 目录执行更新，沿用原项目名和 `certrelay-data` 数据卷。
+
+```sh
+docker compose up -d --pull always --wait certrelay
+```
+
+从旧的文件型 Secret 配置迁移时，先把 Cloudflare Token 填到 `.env`，再更新 Compose 的 `environment` 配置。如果已有管理员，继续用原来的密码登录，`.env` 中的初始密码可以留空。备份 `certrelay-data` 可保留管理员校验数据、SQLite、ACME 账户、SSH 密钥和证书私钥。`.env` 需单独妥善保管。
 
 ## 节点接入
 
 节点可填写域名、IPv4 或 IPv6 地址。SSH 端口默认填写 `22`。在目标 Linux 节点上准备专用部署用户，以及此用户可写的证书目录，例如 `/srv/tls/certrelay`。节点需要 GNU `tar`、`mktemp`、`sha256sum`、`flock`、`mv`、`ln`、`readlink`。
 
-1. 把节点管理页显示的管理机公钥添加到部署用户的 `~/.ssh/authorized_keys`。
-2. 从节点控制台用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 查看并核对 SSH 主机公钥指纹，再填入管理台。使用其他主机密钥类型时，选用协商所用的公钥文件。
-3. 保存后点击「测试连接」。通过检测且处于启用状态的节点可参与分发。
+1. 在节点管理页点「复制管理机公钥」，把整行追加到**目标节点部署用户**的 `~/.ssh/authorized_keys`。
+2. 在**目标节点控制台**查询 SSH 主机公钥指纹，再把 SSH 连接使用的主机密钥对应的完整 `SHA256:…` 填入节点表单。启用了 ECDSA 的节点通常选 ECDSA。SSH 配置使用自定义主机密钥路径时，请查询对应的 `.pub` 文件。
+
+   ```sh
+   for key in /etc/ssh/ssh_host_*_key.pub; do
+     [ ! -f "$key" ] || ssh-keygen -E sha256 -lf "$key"
+   done
+   ```
+
+3. 保存后点击「检测连接」。通过检测且处于启用状态的节点可参与分发。
 4. 首次使用 Nginx 时先用「仅写入文件」部署一版。分发记录显示真实路径 `<证书目录>/<证书 ID>/current`。将 Nginx 指向该目录下的 `fullchain.pem` 和 `privkey.pem`，并确保 Nginx 主进程可以读取。
 5. 使用系统 Nginx 重载模式时，安装此仓库的 `deploy/certrelay-nginx` 到节点的 `/usr/local/sbin/certrelay-nginx`，设置 `root:root` 属主和 `0755` 权限。用 `visudo` 给部署用户开放两条固定命令，将下例的 `deploy` 换成真实用户。
 
@@ -37,6 +77,12 @@ deploy ALL=(root) NOPASSWD: /usr/local/sbin/certrelay-nginx check, /usr/local/sb
 ```
 
 助手脚本调用 `/usr/sbin/nginx` 和 `/usr/bin/systemctl`。路径不同的系统可由管理员调整脚本。节点分发使用独立版本目录和原子链接切换，Nginx 检测或重载失败时尝试恢复旧版。删除节点只解除以后的分发绑定，保留历史记录和节点磁盘中的证书文件。
+
+CertRelay 首次启动时自动生成管理机 SSH 密钥，私钥保存在 `certrelay-data` 数据卷的 `/data/deploy_ed25519`。在管理机的 Compose 目录查看文件权限和状态。
+
+```sh
+docker compose exec certrelay ls -l /data/deploy_ed25519
+```
 
 ## 签发和续期
 
