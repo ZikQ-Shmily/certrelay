@@ -137,11 +137,13 @@ func (c *Client) execute(ctx context.Context, node Node, script string, input *b
 		case 13:
 			return errors.New("证书上传或完整性校验失败")
 		case 14:
-			return errors.New("Nginx 检查或重载失败，已恢复证书路径")
+			return errors.New("Nginx 检查或重载失败，已恢复原证书文件")
 		case 15:
-			return errors.New("证书路径切换失败，请检查 current 链接")
+			return errors.New("证书文件替换失败，请检查节点目录及权限")
 		case 16:
 			return errors.New("新证书未生效且回退失败，请检查节点")
+		case 17:
+			return errors.New("目标目录已有其他证书或未受管理的证书文件，请使用该证书的专用目录")
 		}
 	}
 	return errors.New("节点证书操作失败，请检查节点权限及可用空间")
@@ -153,7 +155,7 @@ func quote(value string) string {
 
 const checkScript = `
 cd "$1" && [ -w . ] || exit 10
-for tool in tar mktemp sha256sum flock mv ln readlink; do
+for tool in tar mktemp sha256sum flock cp mv; do
 	command -v "$tool" >/dev/null 2>&1 || exit 11
 done
 if [ "$2" = nginx ]; then
@@ -165,36 +167,90 @@ fi
 const installScript = `set -eu
 ` + checkScript + `
 umask 077
-mkdir -p -- "$3" && [ ! -L "$3" ] && cd "$3" || exit 10
-exec 9>.certrelay.lock
+[ ! -L .certrelay.lock ] || exit 15
+exec 9>>.certrelay.lock
 flock -w 15 9 || exit 15
-[ ! -e current ] || [ -L current ] || exit 15
-old=$(readlink current || true)
-stage=$(mktemp -d .certrelay-XXXXXXXX) || exit 10
-link="$stage.link"
-cleanup() {
-	rm -f -- "$link"
-	if [ "$(readlink current || true)" != "$stage" ]; then
-		rm -rf -- "$stage"
+owner=.certrelay-owner
+pending=.certrelay-pending
+files="fullchain.pem privkey.pem SHA256SUMS $owner"
+scratch=$(mktemp -d .certrelay-deploy-XXXXXXXX) || exit 10
+active=0
+
+exists() {
+	[ -e "$1" ] || [ -L "$1" ]
+}
+
+nginx() {
+	sudo -n /usr/local/sbin/certrelay-nginx "$1"
+}
+
+restore() {
+	[ -d "$pending/old" ] && [ ! -L "$pending" ] || return 1
+	for file in $files; do
+		if exists "$pending/old/$file"; then
+			cp -a -- "$pending/old/$file" "$scratch/restore" &&
+				mv -Tf -- "$scratch/restore" "$file" || return 1
+		else
+			rm -f -- "$file" || return 1
+		fi
+	done
+	if [ -f "$pending/reload" ] && [ -f "$pending/old/fullchain.pem" ] && [ -f "$pending/old/privkey.pem" ]; then
+		nginx check && nginx reload || return 1
 	fi
 }
-trap cleanup EXIT
-tar -xf - -C "$stage" || exit 13
-(cd "$stage" && sha256sum -c SHA256SUMS >/dev/null) || exit 13
-chmod 644 -- "$stage/fullchain.pem"
-chmod 600 -- "$stage/privkey.pem"
-ln -s -- "$stage" "$link" && mv -Tf -- "$link" current || exit 15
-if [ "$2" = nginx ]; then
-	if ! sudo -n /usr/local/sbin/certrelay-nginx check || ! sudo -n /usr/local/sbin/certrelay-nginx reload; then
-		if [ -n "$old" ]; then
-			ln -s -- "$old" "$link" && mv -Tf -- "$link" current || exit 16
-			sudo -n /usr/local/sbin/certrelay-nginx check && sudo -n /usr/local/sbin/certrelay-nginx reload || exit 16
-		else
-			rm -f -- current || exit 16
-		fi
-		exit 14
+
+cleanup() {
+	status=$?
+	trap - EXIT HUP INT TERM
+	if [ "$active" = 1 ] && exists "$pending"; then
+		restore && mv -Tf -- "$pending" "$scratch/rolled-back" || status=16
 	fi
+	rm -rf -- "$scratch"
+	exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 15' HUP INT TERM
+
+# An interrupted installation leaves its backups in the target directory.
+if exists "$pending"; then
+	restore && mv -Tf -- "$pending" "$scratch/interrupted" || exit 16
 fi
+
+if exists "$owner"; then
+	[ -f "$owner" ] && [ ! -L "$owner" ] || exit 17
+	IFS= read -r certificate_id < "$owner" || exit 17
+	[ "$certificate_id" = "$3" ] || exit 17
+else
+	for file in fullchain.pem privkey.pem SHA256SUMS; do
+		if exists "$file"; then exit 17; fi
+	done
+fi
+
+prepared="$scratch/prepared"
+mkdir -p -- "$prepared/new" "$prepared/old" || exit 10
+tar -xf - -C "$prepared/new" || exit 13
+(cd "$prepared/new" && sha256sum -c SHA256SUMS >/dev/null) || exit 13
+chmod 644 -- "$prepared/new/fullchain.pem" || exit 15
+chmod 600 -- "$prepared/new/privkey.pem" || exit 15
+printf '%s\n' "$3" > "$prepared/new/$owner" || exit 15
+
+for file in $files; do
+	if exists "$file"; then
+		[ -f "$file" ] && [ ! -L "$file" ] && cp -a -- "$file" "$prepared/old/$file" || exit 15
+	fi
+done
+
+active=1
+mv -Tf -- "$prepared" "$pending" || exit 15
+for file in $files; do
+	mv -Tf -- "$pending/new/$file" "$file" || exit 15
+done
+if [ "$2" = nginx ]; then
+	nginx check || exit 14
+	: > "$pending/reload" || exit 15
+	nginx reload || exit 14
+fi
+mv -Tf -- "$pending" "$scratch/committed" || exit 15
 `
 
 func (c *Client) Check(ctx context.Context, node Node) error {
@@ -203,7 +259,7 @@ func (c *Client) Check(ctx context.Context, node Node) error {
 
 func (c *Client) Install(ctx context.Context, node Node, certificateID string, chain, privateKey []byte) error {
 	if len(certificateID) != 32 || strings.Trim(certificateID, "0123456789abcdef") != "" {
-		return errors.New("证书目录名称无效")
+		return errors.New("证书 ID 无效")
 	}
 	if _, err := tls.X509KeyPair(chain, privateKey); err != nil {
 		return errors.New("证书与私钥不匹配")
