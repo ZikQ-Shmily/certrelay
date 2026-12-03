@@ -269,7 +269,7 @@
             </li>
             <li>在目标节点控制台查询 SSH 主机指纹。
               <code class="cr-step-code">for key in /etc/ssh/ssh_host_*_key.pub; do [ ! -f "$key" ] || ssh-keygen -E sha256 -lf "$key"; done</code>
-              复制 SSH 连接使用的主机密钥对应的完整 <code>SHA256:…</code>。启用了 ECDSA 的节点通常选 ECDSA。
+              复制 SSH 服务已启用的 Ed25519、ECDSA 或 RSA（RSA-SHA2）主机密钥对应的完整 <code>SHA256:…</code>。
             </li>
             <li>授予部署用户证书目录写权限。选择 Nginx 时，还需配置重载权限。</li>
             <li>填好连接信息后，可以先点「检测连接」再保存节点。</li>
