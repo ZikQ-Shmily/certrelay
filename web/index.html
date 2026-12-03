@@ -45,12 +45,12 @@
     </div>
   </header>
   <p class="cr-global" id="cr-global" role="status" hidden></p>
-  <div class="cr-job-list" id="cr-jobs" aria-live="polite" hidden></div>
   <nav class="cr-nav" aria-label="控制台">
     <button type="button" data-view="certificates" aria-pressed="true">证书管理</button>
     <button type="button" data-view="issue" aria-pressed="false">证书申请</button>
     <button type="button" data-view="nodes" aria-pressed="false">节点管理</button>
     <button type="button" data-view="deploy" aria-pressed="false">分发记录</button>
+    <button type="button" data-view="jobs" aria-pressed="false">操作日志</button>
     <button type="button" data-view="cloudflare" aria-pressed="false">Cloudflare 设置</button>
   </nav>
 
@@ -101,9 +101,9 @@
         <div class="cr-panel">
           <h3>DNS 配置</h3>
           <div class="cr-token">
-            <span>API Token <small class="cr-meta">Docker Secret</small></span>
-            <span class="cr-status cr-warn" id="cr-cf-mount">未挂载</span>
-            <code>/run/secrets/cloudflare_dns_api_token</code>
+            <span>API Token</span>
+            <span class="cr-status cr-warn" id="cr-cf-config-status">未配置</span>
+            <code>CF_DNS_API_TOKEN</code>
           </div>
           <div class="cr-cf-fields">
             <label class="cr-field">
@@ -128,11 +128,11 @@
         </div>
       </div>
       <div class="cr-cf-footer">
-        <p class="cr-meta" id="cr-cf-feedback" role="status"></p>
         <div class="cr-cf-buttons">
           <button type="button" class="cr-secondary" id="cr-cf-test">测试连接</button>
           <button type="submit" class="cr-primary" id="cr-cf-save">保存设置</button>
         </div>
+        <p class="cr-meta" id="cr-cf-feedback" role="status" hidden></p>
       </div>
     </form>
   </section>
@@ -257,18 +257,21 @@
             <label class="cr-field"><span>部署方式</span><select name="mode"><option value="files">仅写入文件</option><option value="nginx">写入后重载 Nginx</option></select></label>
             <label class="cr-field cr-node-wide"><span>证书目录</span><input name="directory" placeholder="/srv/tls/example" required></label>
             <label class="cr-field cr-node-wide"><span>SSH 主机指纹</span><input name="fingerprint" required placeholder="SHA256:…" spellcheck="false" aria-describedby="cr-node-fingerprint-tip"></label>
-            <span class="cr-meta cr-node-wide" id="cr-node-fingerprint-tip">从节点控制台核对后填写，连接检测需要该指纹。</span>
+            <span class="cr-meta cr-node-wide" id="cr-node-fingerprint-tip">填写从目标节点控制台查到的完整 SHA256 指纹，查询命令见 SSH 免密接入。</span>
           </div>
         </div>
         <div class="cr-panel">
           <h3>SSH 免密接入</h3>
           <ol class="cr-steps">
-            <li>在节点的部署用户下添加管理机公钥。
-              <code id="cr-ssh-public-key">管理机公钥尚未配置</code>
-              <code>~/.ssh/authorized_keys</code>
+            <li>复制下面这行管理机公钥，在目标节点追加到部署用户的 <code>~/.ssh/authorized_keys</code>。
+              <code class="cr-step-code" id="cr-ssh-public-key">管理机公钥尚未配置</code>
             </li>
-            <li>从节点控制台核对 SSH 主机指纹。</li>
+            <li>在目标节点控制台查询 SSH 主机指纹。
+              <code class="cr-step-code">for key in /etc/ssh/ssh_host_*_key.pub; do [ ! -f "$key" ] || ssh-keygen -E sha256 -lf "$key"; done</code>
+              复制 SSH 连接使用的主机密钥对应的完整 <code>SHA256:…</code>。启用了 ECDSA 的节点通常选 ECDSA。
+            </li>
             <li>授予部署用户证书目录写权限。选择 Nginx 时，还需配置重载权限。</li>
+            <li>保存节点后点击「检测连接」。</li>
           </ol>
           <button type="button" class="cr-text-button" id="cr-copy-ssh" disabled>复制管理机公钥</button>
         </div>
@@ -309,6 +312,11 @@
       </div>
       <div id="cr-result-rows" aria-live="polite"></div>
     </div>
+  </section>
+
+  <section class="cr-page" data-page="jobs" aria-labelledby="cr-jobs-title" hidden>
+    <div class="cr-title"><h2 id="cr-jobs-title">操作日志</h2></div>
+    <div class="cr-job-list" id="cr-jobs"></div>
   </section>
 
   <section class="cr-page" data-page="account" aria-labelledby="cr-password-title" hidden>

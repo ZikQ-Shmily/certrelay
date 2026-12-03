@@ -148,12 +148,12 @@ async function refreshState() {
     certificates: ["certificates"],
     nodes: ["nodes", "sshPublicKey"],
     deploy: ["certificates", "nodes"],
+    jobs: ["jobs", "certificates"],
     issue: ["nodes", "cloudflare"],
     cloudflare: ["cloudflare"]
   };
   const changed = (field) => JSON.stringify(state[field]) !== JSON.stringify(previous[field]);
   if (relevant[page]?.some(changed)) renderPage();
-  if (changed("jobs")) renderJobs();
   scheduleRefresh();
 }
 
@@ -190,32 +190,42 @@ function renderPage() {
   if (page === "certificates") renderCertificates();
   if (page === "nodes" && nodeForm.hidden) renderNodes();
   if (page === "deploy") renderRelease();
+  if (page === "jobs") renderJobs();
   if (page === "issue") renderTargets();
   if (page === "cloudflare") renderCloudflare();
 }
 
 function renderJobs() {
-  const container = get("jobs");
-  const visibleJobs = state.jobs.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 3);
-  container.hidden = !visibleJobs.length;
-  container.replaceChildren(...visibleJobs.map((job) => {
-    const item = document.createElement("div");
+  const labels = { running: "进行中", success: "已完成", failed: "失败" };
+  const rows = state.jobs.map((job) => {
+    const item = document.createElement("article");
     item.className = "cr-job";
-    const labels = { running: "进行中", success: "已完成", failed: "失败" };
-    const status = makeBadge(labels[job.status] || job.status, job.status === "failed" ? "warn" : "ok");
-    const detail = document.createElement("span");
-    detail.textContent = job.message || job.kind;
-    item.append(status, detail);
-    if (getCertificate(job.certificateId)) {
+    const heading = document.createElement("div");
+    heading.className = "cr-job-heading";
+    const title = document.createElement("h3");
+    title.textContent = job.kind;
+    const time = document.createElement("time");
+    time.className = "cr-meta";
+    time.dateTime = job.createdAt;
+    time.textContent = formatDate(job.createdAt);
+    heading.append(title, makeBadge(labels[job.status] || job.status, job.status === "failed" ? "warn" : "ok"), time);
+    item.append(heading);
+    if (job.message) {
+      const detail = document.createElement("p");
+      detail.textContent = job.message;
+      item.append(detail);
+    }
+    if (currentVersion(getCertificate(job.certificateId))) {
       const view = document.createElement("button");
       view.type = "button";
       view.className = "cr-text-button";
       view.textContent = "查看版本记录";
       view.addEventListener("click", () => showRelease(job.certificateId));
-      item.append(" · ", view);
+      item.append(view);
     }
     return item;
-  }));
+  });
+  renderList(get("jobs"), rows, "暂无操作日志。");
 }
 
 function makeBadge(value, mood) {
@@ -290,7 +300,7 @@ function renderCertificates() {
     renew.addEventListener("click", () => action(renew, async () => {
       await request(certificatePath(certificate.id) + "/renew", "POST", {});
       await refreshState();
-      feedback(get("certs-feedback"), "续期任务已提交。");
+      feedback(get("certs-feedback"), "续期任务已提交，可在操作日志查看进度。");
     }, get("certs-feedback")));
     return card;
   });
@@ -522,6 +532,7 @@ function renderRelease() {
       retry.addEventListener("click", () => action(retry, async () => {
         await request(certificatePath(selected.id) + "/deploy", "POST", { targets: [result.node] });
         await refreshState();
+        feedback(get("release-feedback"), "分发任务已提交，可在操作日志查看进度。");
       }, get("release-feedback")));
       controls.append(retry);
     }
@@ -539,7 +550,7 @@ function resetCFCheck() {
 
 function renderCloudflare() {
   const configured = state.cloudflare.tokenConfigured;
-  setBadge(get("cf-mount"), configured ? "已挂载" : "未挂载", configured ? "ok" : "warn");
+  setBadge(get("cf-config-status"), configured ? "已配置" : "未配置", configured ? "ok" : "warn");
   get("cf-test").disabled = !configured;
 }
 
@@ -577,8 +588,9 @@ issueForm.addEventListener("submit", (event) => {
     await refreshState();
     if (deploying || getCertificate(result.certificateId)) {
       showRelease(deploying || result.certificateId);
+      if (deploying) feedback(get("release-feedback"), "分发任务已提交，可在操作日志查看进度。");
     } else {
-      feedback(get("issue-feedback"), "签发任务已提交，签发成功后可在证书管理查看。");
+      feedback(get("issue-feedback"), "签发任务已提交，可在操作日志查看进度。");
     }
   }, get("issue-feedback"));
 });
