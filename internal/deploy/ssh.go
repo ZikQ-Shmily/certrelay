@@ -1,0 +1,229 @@
+package deploy
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type Node struct {
+	Host, Username, Fingerprint, Directory, Mode string
+	Port                                         int
+}
+
+type Client struct {
+	signer    ssh.Signer
+	PublicKey string
+}
+
+func Open(dataDir string) (*Client, error) {
+	filename := filepath.Join(dataDir, "deploy_ed25519")
+	key, err := os.ReadFile(filename)
+	if errors.Is(err, os.ErrNotExist) {
+		_, privateKey, genErr := ed25519.GenerateKey(rand.Reader)
+		if genErr != nil {
+			return nil, genErr
+		}
+		block, marshalErr := ssh.MarshalPrivateKey(privateKey, "certrelay@manager")
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		key = pem.EncodeToMemory(block)
+		tmp, fileErr := os.CreateTemp(dataDir, ".deploy-key-*")
+		if fileErr != nil {
+			return nil, fileErr
+		}
+		defer os.Remove(tmp.Name())
+		_, writeErr := tmp.Write(key)
+		syncErr := tmp.Sync()
+		closeErr := tmp.Close()
+		if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+			return nil, err
+		}
+		if err := os.Link(tmp.Name(), filename); !errors.Is(err, os.ErrExist) && err != nil {
+			return nil, err
+		}
+		key, err = os.ReadFile(filename)
+	}
+	if err != nil {
+		return nil, err
+	}
+	signer, err := ssh.ParsePrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("read deployment key: %w", err)
+	}
+	return &Client{signer: signer, PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " certrelay@manager"}, nil
+}
+
+var errHostKey = errors.New("节点 SSH 主机指纹不匹配")
+var errAuth = errors.New("SSH 公钥登录失败，请检查节点部署用户和 authorized_keys")
+
+func (c *Client) execute(ctx context.Context, node Node, script string, input *bytes.Buffer, certificateID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	address := net.JoinHostPort(node.Host, strconv.Itoa(node.Port))
+	dialer := net.Dialer{Timeout: 8 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return errors.New("无法连接节点 SSH，请检查地址、端口和网络")
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	expected := strings.TrimSuffix(node.Fingerprint, "=")
+	config := &ssh.ClientConfig{
+		User: node.Username,
+		Auth: []ssh.AuthMethod{ssh.PublicKeys(c.signer)},
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			if ssh.FingerprintSHA256(key) != expected {
+				return errHostKey
+			}
+			return nil
+		},
+	}
+	transport, channels, requests, err := ssh.NewClientConn(conn, address, config)
+	if err != nil {
+		if errors.Is(err, errHostKey) {
+			return errHostKey
+		}
+		if ctx.Err() != nil {
+			return errors.New("SSH 连接超时")
+		}
+		return errAuth
+	}
+	client := ssh.NewClient(transport, channels, requests)
+	defer client.Close()
+	session, err := client.NewSession()
+	if err != nil {
+		return errors.New("无法开启 SSH 会话")
+	}
+	defer session.Close()
+	if input != nil {
+		session.Stdin = input
+	}
+	err = session.Run("sh -c " + quote(script) + " certrelay " + quote(node.Directory) + " " + quote(node.Mode) + " " + quote(certificateID))
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return errors.New("SSH 操作超时，请检测节点状态后重试")
+	}
+	var exit *ssh.ExitError
+	if errors.As(err, &exit) {
+		switch exit.ExitStatus() {
+		case 10:
+			return errors.New("节点证书目录不存在或不可写")
+		case 11:
+			return errors.New("节点缺少证书部署所需的 Linux 工具")
+		case 12:
+			return errors.New("部署用户缺少 Nginx 检查或重载权限")
+		case 13:
+			return errors.New("证书上传或完整性校验失败")
+		case 14:
+			return errors.New("Nginx 检查或重载失败，已恢复证书路径")
+		case 15:
+			return errors.New("证书路径切换失败，请检查 current 链接")
+		case 16:
+			return errors.New("新证书未生效且回退失败，请检查节点")
+		}
+	}
+	return errors.New("节点证书操作失败，请检查节点权限及可用空间")
+}
+
+func quote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+const checkScript = `
+cd "$1" && [ -w . ] || exit 10
+for tool in tar mktemp sha256sum flock mv ln readlink; do
+	command -v "$tool" >/dev/null 2>&1 || exit 11
+done
+if [ "$2" = nginx ]; then
+	sudo -n -l -- /usr/local/sbin/certrelay-nginx check >/dev/null 2>&1 &&
+	sudo -n -l -- /usr/local/sbin/certrelay-nginx reload >/dev/null 2>&1 || exit 12
+fi
+`
+
+const installScript = `set -eu
+` + checkScript + `
+umask 077
+mkdir -p -- "$3" && [ ! -L "$3" ] && cd "$3" || exit 10
+exec 9>.certrelay.lock
+flock -w 15 9 || exit 15
+[ ! -e current ] || [ -L current ] || exit 15
+old=$(readlink current || true)
+stage=$(mktemp -d .certrelay-XXXXXXXX) || exit 10
+link="$stage.link"
+cleanup() {
+	rm -f -- "$link"
+	if [ "$(readlink current || true)" != "$stage" ]; then
+		rm -rf -- "$stage"
+	fi
+}
+trap cleanup EXIT
+tar -xf - -C "$stage" || exit 13
+(cd "$stage" && sha256sum -c SHA256SUMS >/dev/null) || exit 13
+chmod 644 -- "$stage/fullchain.pem"
+chmod 600 -- "$stage/privkey.pem"
+ln -s -- "$stage" "$link" && mv -Tf -- "$link" current || exit 15
+if [ "$2" = nginx ]; then
+	if ! sudo -n /usr/local/sbin/certrelay-nginx check || ! sudo -n /usr/local/sbin/certrelay-nginx reload; then
+		if [ -n "$old" ]; then
+			ln -s -- "$old" "$link" && mv -Tf -- "$link" current || exit 16
+			sudo -n /usr/local/sbin/certrelay-nginx check && sudo -n /usr/local/sbin/certrelay-nginx reload || exit 16
+		else
+			rm -f -- current || exit 16
+		fi
+		exit 14
+	fi
+fi
+`
+
+func (c *Client) Check(ctx context.Context, node Node) error {
+	return c.execute(ctx, node, checkScript, nil, "")
+}
+
+func (c *Client) Install(ctx context.Context, node Node, certificateID string, chain, privateKey []byte) error {
+	if len(certificateID) != 32 || strings.Trim(certificateID, "0123456789abcdef") != "" {
+		return errors.New("证书目录名称无效")
+	}
+	if _, err := tls.X509KeyPair(chain, privateKey); err != nil {
+		return errors.New("证书与私钥不匹配")
+	}
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	files := []struct {
+		name string
+		data []byte
+	}{{"fullchain.pem", chain}, {"privkey.pem", privateKey}, {"SHA256SUMS", sums(chain, privateKey)}}
+	for _, file := range files {
+		if err := writer.WriteHeader(&tar.Header{Name: file.name, Mode: 0600, Size: int64(len(file.data))}); err != nil {
+			return err
+		}
+		if _, err := writer.Write(file.data); err != nil {
+			return err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	return c.execute(ctx, node, installScript, &archive, certificateID)
+}
