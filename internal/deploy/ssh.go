@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,45 +72,102 @@ func Open(dataDir string) (*Client, error) {
 
 var errHostKey = errors.New("节点 SSH 主机指纹不匹配")
 var errAuth = errors.New("SSH 公钥登录失败，请检查节点部署用户和 authorized_keys")
+var errDial = errors.New("无法连接节点 SSH，请检查地址、端口和网络")
+var errConnectTimeout = errors.New("SSH 连接超时")
 
-func (c *Client) execute(ctx context.Context, node Node, script string, input *bytes.Buffer, certificateID string) error {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	address := net.JoinHostPort(node.Host, strconv.Itoa(node.Port))
+type hostKeyMismatch struct{ keyFormat string }
+
+func (e *hostKeyMismatch) Error() string { return errHostKey.Error() }
+func (e *hostKeyMismatch) Unwrap() error { return errHostKey }
+
+func hostKeyFormat(algorithm string) string {
+	switch algorithm {
+	case ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512:
+		return ssh.KeyAlgoRSA
+	case ssh.CertAlgoRSASHA256v01, ssh.CertAlgoRSASHA512v01:
+		return ssh.CertAlgoRSAv01
+	default:
+		return algorithm
+	}
+}
+
+func dialSSH(ctx context.Context, address string, config *ssh.ClientConfig) (*ssh.Client, error) {
 	dialer := net.Dialer{Timeout: 8 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
-		return errors.New("无法连接节点 SSH，请检查地址、端口和网络")
+		return nil, errDial
 	}
-	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	transport, channels, requests, err := ssh.NewClientConn(conn, address, config)
+	if err != nil {
+		return nil, err
+	}
+	return ssh.NewClient(transport, channels, requests), nil
+}
+
+func (c *Client) connectNode(ctx context.Context, node Node) (*ssh.Client, error) {
+	address := net.JoinHostPort(node.Host, strconv.Itoa(node.Port))
 	expected := strings.TrimSuffix(node.Fingerprint, "=")
 	config := &ssh.ClientConfig{
 		User: node.Username,
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(c.signer)},
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if ssh.FingerprintSHA256(key) != expected {
-				return errHostKey
+				return &hostKeyMismatch{keyFormat: key.Type()}
 			}
 			return nil
 		},
 	}
-	transport, channels, requests, err := ssh.NewClientConn(conn, address, config)
-	if err != nil {
-		if errors.Is(err, errHostKey) {
-			return errHostKey
+	for {
+		client, err := dialSSH(ctx, address, config)
+		if err == nil {
+			return client, nil
 		}
 		if ctx.Err() != nil {
-			return errors.New("SSH 连接超时")
+			return nil, errConnectTimeout
 		}
-		return errAuth
+		if errors.Is(err, errDial) {
+			return nil, err
+		}
+		var mismatch *hostKeyMismatch
+		if errors.As(err, &mismatch) {
+			// Keep the library defaults on the first dial. Retry with the same
+			// fingerprint pin and omit the host key format already rejected.
+			algorithms := ssh.SupportedAlgorithms().HostKeys
+			if config.HostKeyAlgorithms != nil {
+				algorithms = slices.Clone(config.HostKeyAlgorithms)
+			}
+			remaining := slices.DeleteFunc(algorithms, func(algorithm string) bool {
+				return hostKeyFormat(algorithm) == mismatch.keyFormat
+			})
+			if len(remaining) == 0 || (config.HostKeyAlgorithms != nil && len(remaining) == len(algorithms)) {
+				return nil, errHostKey
+			}
+			config.HostKeyAlgorithms = remaining
+			continue
+		}
+		var negotiation *ssh.AlgorithmNegotiationError
+		if config.HostKeyAlgorithms != nil && errors.As(err, &negotiation) && negotiation.What == "host key" {
+			return nil, errHostKey
+		}
+		return nil, errAuth
 	}
-	client := ssh.NewClient(transport, channels, requests)
+}
+
+func (c *Client) execute(ctx context.Context, node Node, script string, input *bytes.Buffer, certificateID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	client, err := c.connectNode(ctx, node)
+	if err != nil {
+		return err
+	}
 	defer client.Close()
+	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stop()
 	session, err := client.NewSession()
 	if err != nil {
 		return errors.New("无法开启 SSH 会话")
@@ -124,6 +182,9 @@ func (c *Client) execute(ctx context.Context, node Node, script string, input *b
 	}
 	if ctx.Err() != nil {
 		return errors.New("SSH 操作超时，请检测节点状态后重试")
+	}
+	if errors.Is(err, errHostKey) {
+		return errHostKey
 	}
 	var exit *ssh.ExitError
 	if errors.As(err, &exit) {
