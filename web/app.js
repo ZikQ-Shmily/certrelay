@@ -338,7 +338,7 @@ function renderNodes() {
       feedback(get("node-feedback"), node.name + (node.enabled ? " 已停用。" : " 已启用。"));
     }, get("node-feedback")));
     const check = field("test-node");
-    check.addEventListener("click", () => runNodeCheck(check, node.id, get("node-feedback")));
+    check.addEventListener("click", () => action(check, () => checkNodeConnection(get("node-feedback"), node.id), get("node-feedback")));
     return card;
   });
   renderList(get("node-list"), rows, "暂无节点。新增节点后即可配置 SSH 免密分发。");
@@ -362,10 +362,9 @@ function openNodeEditor(id) {
   get("node-add").hidden = true;
   get("node-list").hidden = true;
   nodeForm.hidden = false;
-  get("node-test").disabled = !node;
   get("ssh-public-key").textContent = state.sshPublicKey || "管理机公钥尚未配置";
   get("copy-ssh").disabled = !state.sshPublicKey || !navigator.clipboard;
-  feedback(get("node-check"), node?.check?.message || (node ? "" : "保存节点后可进行 SSH 连接检测。"), node?.check?.ok === false);
+  feedback(get("node-check"), node?.check?.message, node?.check?.ok === false);
   nodeForm.elements.namedItem("name").focus();
 }
 
@@ -392,15 +391,33 @@ function closeRemoval() {
   get("node-removal").hidden = true;
 }
 
-async function runNodeCheck(button, id, output) {
+function readNodeDraft() {
+  const fields = new FormData(nodeForm);
+  const draft = Object.fromEntries(nodeFields.map((field) => [field, fields.get(field).trim()]));
+  draft.port = Number(draft.port);
+  return draft;
+}
+
+function nodeFormAction(button, work) {
   return action(button, async () => {
+    const controls = Array.from(nodeForm.elements).filter((control) => !control.disabled);
+    for (const control of controls) control.disabled = true;
     try {
-      const result = await request(nodePath(id) + "/check", "POST", {});
-      feedback(output, result.message || (result.ok ? "SSH 连接检测通过。" : "SSH 连接检测未通过。"), !result.ok);
+      await work();
     } finally {
-      await refreshState();
+      for (const control of controls) control.disabled = false;
     }
-  }, output);
+  }, get("node-check"));
+}
+
+async function checkNodeConnection(output, id, draft = {}) {
+  const path = id ? nodePath(id) + "/check" : "/api/nodes/check";
+  try {
+    const result = await request(path, "POST", draft);
+    feedback(output, result.message || (result.ok ? "SSH 连接检测通过。" : "SSH 连接检测未通过。"), !result.ok);
+  } finally {
+    if (id) await refreshState();
+  }
 }
 
 function selectedTargets() {
@@ -615,24 +632,31 @@ get("copy-ssh").addEventListener("click", () => action(get("copy-ssh"), async ()
   await navigator.clipboard.writeText(state.sshPublicKey);
   feedback(get("node-check"), "管理机公钥已复制。");
 }, get("node-check")));
-nodeForm.addEventListener("input", () => {
-  get("node-test").disabled = true;
-  feedback(get("node-check"), "保存变更后可重新检测连接。");
+nodeForm.addEventListener("input", () => feedback(get("node-check")));
+get("node-test").addEventListener("click", () => {
+  if (!nodeForm.reportValidity()) return;
+  const draft = readNodeDraft();
+  const saved = getNode(editingNodeID);
+  const unchanged = saved && nodeFields.every((field) => field === "name" || draft[field] === saved[field]);
+  const output = get("node-check");
+  nodeFormAction(get("node-test"), async () => {
+    feedback(output, "正在检测 SSH 连接…");
+    if (unchanged) await checkNodeConnection(output, saved.id);
+    else await checkNodeConnection(output, undefined, draft);
+  });
 });
-get("node-test").addEventListener("click", () => runNodeCheck(get("node-test"), editingNodeID, get("node-check")));
 nodeForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  action(get("node-save"), async () => {
-    const fields = Object.fromEntries(new FormData(nodeForm));
-    const draft = {};
-    for (const name of nodeFields) draft[name] = fields[name].trim();
-    draft.port = Number(draft.port);
+  if (get("node-save").disabled) return;
+  const draft = readNodeDraft();
+  nodeFormAction(get("node-save"), async () => {
+    feedback(get("node-check"), "正在保存节点…");
     await request(editingNodeID ? nodePath(editingNodeID) : "/api/nodes", editingNodeID ? "PUT" : "POST", draft);
     closeNodeEditor();
     await refreshState();
     feedback(get("node-feedback"), draft.name + " 已保存。");
     get("node-add").focus();
-  }, get("node-check"));
+  });
 });
 
 get("cloudflare-form").addEventListener("input", resetCFCheck);

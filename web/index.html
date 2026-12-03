@@ -255,7 +255,8 @@
             <label class="cr-field"><span>SSH 端口</span><input type="number" value="22" name="port" min="1" max="65535" required></label>
             <label class="cr-field"><span>部署用户</span><input value="deploy" name="username" required></label>
             <label class="cr-field"><span>部署方式</span><select name="mode"><option value="files">仅写入文件</option><option value="nginx">写入后重载 Nginx</option></select></label>
-            <label class="cr-field cr-node-wide"><span>证书目录</span><input name="directory" placeholder="/srv/tls/example" required></label>
+            <label class="cr-field cr-node-wide"><span>证书目录</span><input name="directory" placeholder="/srv/tls/example" aria-describedby="cr-node-directory-tip" required></label>
+            <span class="cr-meta cr-node-wide" id="cr-node-directory-tip">证书文件直接写入此目录，每张证书使用单独的目录。</span>
             <label class="cr-field cr-node-wide"><span>SSH 主机指纹</span><input name="fingerprint" required placeholder="SHA256:…" spellcheck="false" aria-describedby="cr-node-fingerprint-tip"></label>
             <span class="cr-meta cr-node-wide" id="cr-node-fingerprint-tip">填写从目标节点控制台查到的完整 SHA256 指纹，查询命令见 SSH 免密接入。</span>
           </div>
@@ -271,18 +272,18 @@
               复制 SSH 连接使用的主机密钥对应的完整 <code>SHA256:…</code>。启用了 ECDSA 的节点通常选 ECDSA。
             </li>
             <li>授予部署用户证书目录写权限。选择 Nginx 时，还需配置重载权限。</li>
-            <li>保存节点后点击「检测连接」。</li>
+            <li>填好连接信息后，可以先点「检测连接」再保存节点。</li>
           </ol>
           <button type="button" class="cr-text-button" id="cr-copy-ssh" disabled>复制管理机公钥</button>
         </div>
       </div>
-      <div class="cr-cf-footer">
-        <p class="cr-meta" id="cr-node-check" role="status"></p>
+      <div class="cr-node-form-footer">
         <div class="cr-node-buttons">
           <button type="button" class="cr-secondary" id="cr-node-cancel">返回清单</button>
           <button type="button" class="cr-secondary" id="cr-node-test">检测连接</button>
           <button type="submit" class="cr-primary" id="cr-node-save">保存节点</button>
         </div>
+        <p class="cr-meta" id="cr-node-check" role="status" hidden></p>
       </div>
     </form>
   </section>
