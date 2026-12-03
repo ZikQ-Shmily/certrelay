@@ -60,7 +60,7 @@ docker compose up -d --pull always --wait certrelay
 节点可填写域名、IPv4 或 IPv6 地址。SSH 端口默认填写 `22`。在目标 Linux 节点上准备专用部署用户，以及此用户可写的证书目录，例如 `/srv/tls/example.com`。每个目录用于一张证书，首次分发时使用未放置同名证书文件的目录。节点需要 Linux 上的 `tar`、`mktemp`、`sha256sum`、`flock`、`cp`、`mv`。
 
 1. 在节点管理页点「复制管理机公钥」，把整行追加到**目标节点部署用户**的 `~/.ssh/authorized_keys`。
-2. 在**目标节点控制台**查询 SSH 主机公钥指纹，再把 SSH 连接使用的主机密钥对应的完整 `SHA256:…` 填入节点表单。启用了 ECDSA 的节点通常选 ECDSA。SSH 配置使用自定义主机密钥路径时，请查询对应的 `.pub` 文件。
+2. 在**目标节点控制台**查询 SSH 主机公钥指纹，把 SSH 服务已启用的 Ed25519、ECDSA 或 RSA（RSA-SHA2）密钥对应的完整 `SHA256:…` 填入节点表单。CertRelay 会核对所填指纹。SSH 配置使用自定义主机密钥路径时，请查询对应的 `.pub` 文件。
 
    ```sh
    for key in /etc/ssh/ssh_host_*_key.pub; do
