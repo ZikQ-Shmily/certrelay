@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -370,7 +369,7 @@ func (a *application) deployVersion(task job, id string, number int, ids []strin
 			if n.Mode == "nginx" {
 				item.Detail = "证书已部署，Nginx 已重载"
 			}
-			item.Detail += " · " + path.Join(n.Directory, id, "current")
+			item.Detail += " · " + n.Directory
 			succeeded++
 		}
 		if err := a.saveDeployment(id, number, item, addBinding); err != nil {

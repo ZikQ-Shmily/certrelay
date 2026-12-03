@@ -57,7 +57,7 @@ docker compose up -d --pull always --wait certrelay
 
 ## 节点接入
 
-节点可填写域名、IPv4 或 IPv6 地址。SSH 端口默认填写 `22`。在目标 Linux 节点上准备专用部署用户，以及此用户可写的证书目录，例如 `/srv/tls/certrelay`。节点需要 GNU `tar`、`mktemp`、`sha256sum`、`flock`、`mv`、`ln`、`readlink`。
+节点可填写域名、IPv4 或 IPv6 地址。SSH 端口默认填写 `22`。在目标 Linux 节点上准备专用部署用户，以及此用户可写的证书目录，例如 `/srv/tls/example.com`。每个目录用于一张证书，首次分发时使用未放置同名证书文件的目录。节点需要 Linux 上的 `tar`、`mktemp`、`sha256sum`、`flock`、`cp`、`mv`。
 
 1. 在节点管理页点「复制管理机公钥」，把整行追加到**目标节点部署用户**的 `~/.ssh/authorized_keys`。
 2. 在**目标节点控制台**查询 SSH 主机公钥指纹，再把 SSH 连接使用的主机密钥对应的完整 `SHA256:…` 填入节点表单。启用了 ECDSA 的节点通常选 ECDSA。SSH 配置使用自定义主机密钥路径时，请查询对应的 `.pub` 文件。
@@ -68,15 +68,15 @@ docker compose up -d --pull always --wait certrelay
    done
    ```
 
-3. 保存后点击「检测连接」。通过检测且处于启用状态的节点可参与分发。
-4. 首次使用 Nginx 时先用「仅写入文件」部署一版。分发记录显示真实路径 `<证书目录>/<证书 ID>/current`。将 Nginx 指向该目录下的 `fullchain.pem` 和 `privkey.pem`，并确保 Nginx 主进程可以读取。
+3. 填完表单可先点「检测连接」验证当前填写的信息。保存后，在节点清单检测已保存的配置。通过检测且处于启用状态的节点可参与分发。
+4. 首次使用 Nginx 时先用「仅写入文件」部署一版。将 Nginx 指向节点配置目录下的 `fullchain.pem` 和 `privkey.pem`，并确保 Nginx 主进程可以读取。
 5. 使用系统 Nginx 重载模式时，安装此仓库的 `deploy/certrelay-nginx` 到节点的 `/usr/local/sbin/certrelay-nginx`，设置 `root:root` 属主和 `0755` 权限。用 `visudo` 给部署用户开放两条固定命令，将下例的 `deploy` 换成真实用户。
 
 ```sudoers
 deploy ALL=(root) NOPASSWD: /usr/local/sbin/certrelay-nginx check, /usr/local/sbin/certrelay-nginx reload
 ```
 
-助手脚本调用 `/usr/sbin/nginx` 和 `/usr/bin/systemctl`。路径不同的系统可由管理员调整脚本。节点分发使用独立版本目录和原子链接切换，Nginx 检测或重载失败时尝试恢复旧版。删除节点只解除以后的分发绑定，保留历史记录和节点磁盘中的证书文件。
+助手脚本调用 `/usr/sbin/nginx` 和 `/usr/bin/systemctl`。路径不同的系统可由管理员调整脚本。分发先在目标目录内暂存并校验证书和私钥，再更新目标文件。Nginx 检测或重载失败时尝试恢复旧文件。删除节点只解除以后的分发绑定，保留历史记录和节点磁盘中的证书文件。
 
 CertRelay 首次启动时自动生成管理机 SSH 密钥，私钥保存在 `certrelay-data` 数据卷的 `/data/deploy_ed25519`。在管理机的 Compose 目录查看文件权限和状态。
 

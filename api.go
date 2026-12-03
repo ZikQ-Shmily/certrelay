@@ -77,6 +77,7 @@ func (a *application) register(mux *http.ServeMux, require func(http.Handler) ht
 		"PUT /api/cloudflare":                a.saveCloudflare,
 		"POST /api/cloudflare/check":         a.checkCloudflare,
 		"POST /api/nodes":                    a.saveNode,
+		"POST /api/nodes/check":              a.checkNodeDraft,
 		"PUT /api/nodes/{id}":                a.saveNode,
 		"DELETE /api/nodes/{id}":             a.deleteNode,
 		"POST /api/nodes/{id}/check":         a.checkNode,
@@ -338,6 +339,30 @@ func (a *application) deleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (a *application) checkNodeDraft(w http.ResponseWriter, r *http.Request) {
+	var input nodeInput
+	if !read(w, r, &input) {
+		return
+	}
+	n, err := input.parse()
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	send(w, 200, a.probeNode(r.Context(), n))
+}
+
+func (a *application) probeNode(ctx context.Context, n node) nodeCheck {
+	probe := nodeCheck{OK: true, At: time.Now(), Message: "SSH 公钥认证及部署目录检查通过"}
+	if n.Mode == "nginx" {
+		probe.Message += "，已检查 Nginx sudo 权限"
+	}
+	if err := a.ssh.Check(ctx, n.endpoint()); err != nil {
+		probe.OK, probe.Message = false, err.Error()
+	}
+	return probe
+}
+
 func (a *application) checkNode(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	index := nodeIndex(a.state, r.PathValue("id"))
@@ -348,13 +373,7 @@ func (a *application) checkNode(w http.ResponseWriter, r *http.Request) {
 	}
 	n := a.state.Nodes[index]
 	a.mu.Unlock()
-	probe := nodeCheck{OK: true, At: time.Now(), Message: "SSH 公钥认证及部署目录检查通过"}
-	if n.Mode == "nginx" {
-		probe.Message += "，已检查 Nginx sudo 权限"
-	}
-	if err := a.ssh.Check(r.Context(), n.endpoint()); err != nil {
-		probe.OK, probe.Message = false, err.Error()
-	}
+	probe := a.probeNode(r.Context(), n)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	index = nodeIndex(a.state, n.ID)
