@@ -1,0 +1,6 @@
+.env
+/data/
+/secrets/
+/certrelay
+*.sqlite*
+.DS_Store

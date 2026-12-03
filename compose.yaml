@@ -1,0 +1,33 @@
+services:
+  certrelay:
+    image: ${CERTRELAY_IMAGE:-ghcr.io/zikq-shmily/certrelay:latest}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CERTRELAY_ADMIN_EMAIL: ${CERTRELAY_ADMIN_EMAIL:?Set CERTRELAY_ADMIN_EMAIL}
+      CERTRELAY_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+      CERTRELAY_ACME_EMAIL: ${CERTRELAY_ACME_EMAIL:-}
+      CERTRELAY_STAGING: ${CERTRELAY_STAGING:-true}
+      CERTRELAY_ACME_ACCEPT_TERMS: ${CERTRELAY_ACME_ACCEPT_TERMS:-false}
+      CERTRELAY_SECURE_COOKIE: ${CERTRELAY_SECURE_COOKIE:-true}
+      CF_DNS_API_TOKEN_FILE: /run/secrets/cloudflare_dns_api_token
+    volumes:
+      - certrelay-data:/data
+    secrets:
+      - admin_password
+      - cloudflare_dns_api_token
+
+volumes:
+  certrelay-data:
+
+secrets:
+  admin_password:
+    file: ./secrets/admin_password
+  cloudflare_dns_api_token:
+    file: ./secrets/cloudflare_dns_api_token
