@@ -20,6 +20,7 @@ import (
 	"github.com/go-acme/lego/v5/acme/api"
 	"github.com/go-acme/lego/v5/certcrypto"
 	"github.com/go-acme/lego/v5/certificate"
+	"github.com/go-acme/lego/v5/challenge/dns01"
 	"github.com/go-acme/lego/v5/providers/dns/cloudflare"
 	"github.com/go-acme/lego/v5/registration"
 )
@@ -131,7 +132,9 @@ func (c Client) Issue(ctx context.Context, zone string, names []string, propagat
 	if err != nil {
 		return Bundle{}, c.safeError("Cloudflare DNS 验证配置无效", err)
 	}
-	if err := client.Challenge.SetDNS01Provider(provider); err != nil {
+	// Recursive resolvers can cache NXDOMAIN from lookups before the TXT write.
+	// Keep the authoritative check and let the CA perform independent validation.
+	if err := client.Challenge.SetDNS01Provider(provider, dns01.DisableRecursiveNSsPropagationRequirement()); err != nil {
 		return Bundle{}, err
 	}
 	order := certificate.ObtainRequest{Domains: names, Bundle: true, KeyType: certcrypto.EC256}
