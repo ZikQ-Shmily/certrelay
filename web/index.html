@@ -229,21 +229,26 @@
       <article class="cr-panel cr-managed-node">
         <div class="cr-node-heading">
           <div class="cr-node-identity">
-            <button type="button" class="cr-node-drag" data-node-drag title="拖动排序，也可用上下方向键调整"><span aria-hidden="true">⠿</span></button>
-            <h3 data-node-name></h3>
+            <button type="button" class="cr-node-drag" data-node-drag title="拖动排序，也可用上下方向键调整"><span class="cr-node-grip" aria-hidden="true"></span></button>
+            <div class="cr-node-name-address">
+              <h3 data-node-name></h3>
+              <code data-node-address></code>
+            </div>
           </div>
           <div class="cr-node-badges">
             <span class="cr-status" data-node-enabled></span>
-            <span class="cr-status" data-node-tested></span>
+            <span class="cr-status" data-node-tested role="status"></span>
           </div>
         </div>
-        <dl class="cr-cert-facts">
-          <div><dt>SSH 目标</dt><dd><code data-node-address></code></dd></div>
+        <dl class="cr-cert-facts cr-node-facts">
           <div><dt>证书目录</dt><dd><code data-node-directory></code></dd></div>
           <div><dt>部署方式</dt><dd data-node-mode></dd></div>
         </dl>
         <div class="cr-node-card-footer">
-          <span class="cr-meta" data-node-last-check></span>
+          <div class="cr-node-check-summary">
+            <span class="cr-meta" data-node-last-check></span>
+            <span class="cr-meta" data-node-check-detail hidden></span>
+          </div>
           <div class="cr-node-buttons">
             <button type="button" class="cr-text-button cr-node-delete" data-delete-node>删除</button>
             <button type="button" class="cr-secondary" data-toggle-node></button>

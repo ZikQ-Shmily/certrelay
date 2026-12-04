@@ -28,6 +28,7 @@ let removingNodeID;
 let nodeMaintenanceRunning = false;
 let savingNodeOrder = false;
 let nodeDrag;
+let nodeChecks = new Map();
 let issueTargets = new Set();
 
 function feedback(element, text = "", isError = false) {
@@ -76,6 +77,7 @@ function showLogin(message = "", isError = false) {
   issueForm.reset();
   nodeForm.reset();
   clearNodeDrag();
+  nodeChecks = new Map();
   for (const name of ["node-list", "cert-list", "target-options", "result-rows", "history-certificate", "history-version", "jobs"]) {
     get(name).replaceChildren();
   }
@@ -324,7 +326,6 @@ function nodeAvailable(node) {
 
 function renderNodes() {
   clearNodeDrag();
-  renderNodeToolbar();
   const rows = state.nodes.map((node) => {
     const card = cloneTemplate("node-template");
     const field = (name) => card.querySelector("[data-" + name + "]");
@@ -339,12 +340,9 @@ function renderNodes() {
     drag.addEventListener("keydown", (event) => moveNodeByKey(event, node.id));
     field("node-name").textContent = node.name;
     setBadge(field("node-enabled"), node.enabled ? "已启用" : "已停用", node.enabled ? "" : "warn");
-    setBadge(field("node-tested"), node.check ? node.check.ok ? "连接可用" : "检测未通过" : "待检测",
-      node.check?.ok ? "ok" : "warn");
     field("node-address").textContent = nodeAddress(node);
     field("node-directory").textContent = node.directory;
     field("node-mode").textContent = modeNames[node.mode];
-    field("node-last-check").textContent = node.check ? "上次检测 " + formatDate(node.check.at) : "尚未检测";
     field("edit").addEventListener("click", () => openNodeEditor(node.id));
     field("delete-node").addEventListener("click", () => removePrompt(node));
     const toggle = field("toggle-node");
@@ -354,11 +352,33 @@ function renderNodes() {
       await refreshState();
       feedback(get("node-feedback"), node.name + (node.enabled ? " 已停用。" : " 已启用。"));
     }, get("node-feedback")));
-    const check = field("test-node");
-    check.addEventListener("click", () => action(check, () => checkNodeConnection(get("node-feedback"), node.id), get("node-feedback")));
+    field("test-node").addEventListener("click", () => runNodeChecks([node]));
+    renderNodeCheck(card, node);
     return card;
   });
   renderList(get("node-list"), rows, "暂无节点。新增节点后即可配置 SSH 免密分发。");
+  renderNodeToolbar();
+}
+
+function renderNodeCheck(card, node) {
+  const activity = nodeChecks.get(node.id);
+  const busy = activity?.phase === "waiting" || activity?.phase === "running";
+  const result = activity?.result || node.check;
+  const checkedAt = result?.at || node.check?.at;
+  const badge = card.querySelector("[data-node-tested]");
+  const phaseLabel = activity?.phase === "running" ? "检测中" : "等待检测";
+  const resultLabel = result ? result.ok ? "连接可用" : "检测未通过" : "待检测";
+  setBadge(badge, busy ? phaseLabel : resultLabel, busy || !result ? "" : result.ok ? "ok" : "warn");
+  badge.dataset.checkPhase = activity?.phase || "";
+  card.querySelector("[data-node-last-check]").textContent = checkedAt ? "上次检测 " + formatDate(checkedAt) : "尚未检测";
+  feedback(card.querySelector("[data-node-check-detail]"), busy ? "" : result?.message, !result?.ok);
+  card.querySelector("[data-test-node]").disabled = busy;
+}
+
+function refreshNodeCheckCard(id) {
+  const card = get("node-list").querySelector('[data-node-id="' + CSS.escape(id) + '"]');
+  const node = getNode(id);
+  if (card && node) renderNodeCheck(card, node);
 }
 
 function enabledNodes() {
@@ -372,11 +392,14 @@ function nginxNodes() {
 function renderNodeToolbar() {
   const busy = nodeMaintenanceRunning || savingNodeOrder;
   get("node-toolbar").hidden = !nodeForm.hidden;
-  get("node-check-all").disabled = busy || !enabledNodes().length;
+  const checking = Array.from(nodeChecks.values()).some((check) => check.phase !== "done");
+  get("node-check-all").disabled = busy || checking || !enabledNodes().length;
   get("node-reload-all").hidden = !nginxNodes().length;
   get("node-reload-all").disabled = busy;
   get("node-add").disabled = busy;
-  get("node-list").inert = busy;
+  for (const controls of get("node-list").querySelectorAll("[data-node-drag], .cr-node-buttons")) {
+    controls.inert = busy;
+  }
 }
 
 function startNodeDrag(event, card) {
@@ -460,11 +483,72 @@ function clearNodeMaintenanceResults() {
   list.hidden = true;
 }
 
-async function runNodeMaintenance(nodes, operation) {
+async function runNodeChecks(nodes, batch = false) {
+  if (nodeMaintenanceRunning || savingNodeOrder || !nodes.length) return;
+  if (nodes.some((node) => nodeChecks.has(node.id) && nodeChecks.get(node.id).phase !== "done")) return;
+  const checks = nodeChecks;
+  const output = get("node-feedback");
+  await action(null, async () => {
+    if (batch) {
+      clearNodeDrag();
+      clearNodeMaintenanceResults();
+      closeRemoval();
+      nodeMaintenanceRunning = true;
+      feedback(output, "正在检测 " + nodes.length + " 个节点…");
+    }
+    const entries = nodes.map((node) => {
+      const entry = { id: node.id, phase: "waiting" };
+      checks.set(node.id, entry);
+      refreshNodeCheckCard(node.id);
+      return entry;
+    });
+    renderNodeToolbar();
+    let succeeded = 0;
+    let completed = 0;
+    const check = async (entry) => {
+      entry.phase = "running";
+      refreshNodeCheckCard(entry.id);
+      try {
+        entry.result = await request(nodePath(entry.id) + "/check", "POST", {});
+      } catch (error) {
+        entry.result = { ok: false, message: error.message };
+      }
+      entry.phase = "done";
+      if (nodeChecks !== checks || checks.get(entry.id) !== entry) return;
+      if (entry.result.ok) succeeded++;
+      completed++;
+      refreshNodeCheckCard(entry.id);
+      if (batch && completed < entries.length) {
+        feedback(output, "正在检测节点，已完成 " + completed + " / " + entries.length + "。");
+      }
+    };
+    try {
+      const concurrency = 4;
+      for (let start = 0; start < entries.length && nodeChecks === checks; start += concurrency) {
+        await Promise.all(entries.slice(start, start + concurrency).map(check));
+      }
+      if (nodeChecks !== checks) return;
+      if (batch) {
+        const failed = nodes.length - succeeded;
+        feedback(output, "连接检测完成，" + succeeded + " 个成功，" + failed + " 个失败。", failed > 0);
+      }
+      await refreshState();
+      if (nodeChecks !== checks) return;
+      for (const entry of entries) {
+        if (!entry.result.at || checks.get(entry.id) !== entry) continue;
+        checks.delete(entry.id);
+        refreshNodeCheckCard(entry.id);
+      }
+    } finally {
+      if (batch) nodeMaintenanceRunning = false;
+      renderNodeToolbar();
+    }
+  }, output);
+}
+
+async function runNodeReloads(nodes) {
   if (nodeMaintenanceRunning || savingNodeOrder || !nodes.length) return;
   clearNodeDrag();
-  const reload = operation === "reload";
-  const label = reload ? "Nginx 重载" : "连接检测";
   const list = get("node-maintenance-results");
   const output = get("node-feedback");
   await action(null, async () => {
@@ -484,13 +568,13 @@ async function runNodeMaintenance(nodes, operation) {
       });
       list.replaceChildren(...entries.map((entry) => entry.row));
       list.hidden = false;
-      feedback(output, "正在对 " + nodes.length + " 个节点执行" + label + "…");
+      feedback(output, "正在对 " + nodes.length + " 个节点执行 Nginx 重载…");
       let succeeded = 0;
       const run = async ({ node, row, badge, detail }) => {
         if (!list.contains(row)) return;
         setBadge(badge, "进行中");
         try {
-          const result = await request(nodePath(node.id) + "/" + operation, "POST", {});
+          const result = await request(nodePath(node.id) + "/reload", "POST", {});
           if (result.ok) succeeded++;
           setBadge(badge, result.ok ? "成功" : "失败", result.ok ? "ok" : "warn");
           detail.textContent = result.message;
@@ -499,14 +583,13 @@ async function runNodeMaintenance(nodes, operation) {
           detail.textContent = error.message;
         }
       };
-      const concurrency = reload ? 1 : 4;
-      for (let start = 0; start < entries.length && list.contains(entries[0].row); start += concurrency) {
-        await Promise.all(entries.slice(start, start + concurrency).map(run));
+      for (const entry of entries) {
+        if (!list.contains(entry.row)) return;
+        await run(entry);
       }
       if (!list.contains(entries[0].row)) return;
       const failed = nodes.length - succeeded;
-      feedback(output, label + "完成，" + succeeded + " 个成功，" + failed + " 个失败。", failed > 0);
-      if (!reload) await refreshState();
+      feedback(output, "Nginx 重载完成，" + succeeded + " 个成功，" + failed + " 个失败。", failed > 0);
     } finally {
       nodeMaintenanceRunning = false;
       renderNodeToolbar();
@@ -785,8 +868,8 @@ issueForm.addEventListener("submit", (event) => {
 });
 
 get("node-add").addEventListener("click", () => openNodeEditor());
-get("node-check-all").addEventListener("click", () => runNodeMaintenance(enabledNodes(), "check"));
-get("node-reload-all").addEventListener("click", () => runNodeMaintenance(nginxNodes(), "reload"));
+get("node-check-all").addEventListener("click", () => runNodeChecks(enabledNodes(), true));
+get("node-reload-all").addEventListener("click", () => runNodeReloads(nginxNodes()));
 get("node-cancel").addEventListener("click", () => {
   closeNodeEditor();
   renderNodes();
@@ -797,6 +880,7 @@ get("node-confirm").addEventListener("click", () => action(get("node-confirm"), 
   if (!removingNodeID) return;
   const node = getNode(removingNodeID);
   await request(nodePath(removingNodeID), "DELETE", {});
+  nodeChecks.delete(node.id);
   closeRemoval();
   await refreshState();
   feedback(get("node-feedback"), node.name + " 已删除。");
@@ -826,6 +910,7 @@ nodeForm.addEventListener("submit", (event) => {
   nodeFormAction(get("node-save"), async () => {
     feedback(get("node-check"), "正在保存节点…");
     await request(editingNodeID ? nodePath(editingNodeID) : "/api/nodes", editingNodeID ? "PUT" : "POST", draft);
+    nodeChecks.delete(editingNodeID);
     closeNodeEditor();
     await refreshState();
     feedback(get("node-feedback"), draft.name + " 已保存。");
