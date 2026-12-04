@@ -158,7 +158,7 @@ func (c *Client) connectNode(ctx context.Context, node Node) (*ssh.Client, error
 	}
 }
 
-func (c *Client) execute(ctx context.Context, node Node, script string, input *bytes.Buffer, certificateID string) error {
+func (c *Client) execute(ctx context.Context, node Node, command string, input *bytes.Buffer) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	client, err := c.connectNode(ctx, node)
@@ -176,7 +176,7 @@ func (c *Client) execute(ctx context.Context, node Node, script string, input *b
 	if input != nil {
 		session.Stdin = input
 	}
-	err = session.Run("sh -c " + quote(script) + " certrelay " + quote(node.Directory) + " " + quote(node.Mode) + " " + quote(certificateID))
+	err = session.Run(command)
 	if err == nil {
 		return nil
 	}
@@ -205,6 +205,10 @@ func (c *Client) execute(ctx context.Context, node Node, script string, input *b
 			return errors.New("新证书未生效且回退失败，请检查节点")
 		case 17:
 			return errors.New("目标目录已有其他证书或未受管理的证书文件，请使用该证书的专用目录")
+		case 18:
+			return errors.New("Nginx 配置检查失败，请检查配置和 sudo 权限")
+		case 19:
+			return errors.New("Nginx 重载失败，请检查服务状态和 sudo 权限")
 		}
 	}
 	return errors.New("节点证书操作失败，请检查节点权限及可用空间")
@@ -212,6 +216,10 @@ func (c *Client) execute(ctx context.Context, node Node, script string, input *b
 
 func quote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+func nodeCommand(script string, node Node, certificateID string) string {
+	return "sh -c " + quote(script) + " certrelay " + quote(node.Directory) + " " + quote(node.Mode) + " " + quote(certificateID)
 }
 
 const checkScript = `
@@ -315,7 +323,13 @@ mv -Tf -- "$pending" "$scratch/committed" || exit 15
 `
 
 func (c *Client) Check(ctx context.Context, node Node) error {
-	return c.execute(ctx, node, checkScript, nil, "")
+	return c.execute(ctx, node, nodeCommand(checkScript, node, ""), nil)
+}
+
+func (c *Client) ReloadNginx(ctx context.Context, node Node) error {
+	const command = `sh -c 'sudo -n /usr/local/sbin/certrelay-nginx check || exit 18
+sudo -n /usr/local/sbin/certrelay-nginx reload || exit 19'`
+	return c.execute(ctx, node, command, nil)
 }
 
 func (c *Client) Install(ctx context.Context, node Node, certificateID string, chain, privateKey []byte) error {
@@ -342,5 +356,5 @@ func (c *Client) Install(ctx context.Context, node Node, certificateID string, c
 	if err := writer.Close(); err != nil {
 		return err
 	}
-	return c.execute(ctx, node, installScript, &archive, certificateID)
+	return c.execute(ctx, node, nodeCommand(installScript, node, certificateID), &archive)
 }
