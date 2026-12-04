@@ -416,7 +416,7 @@ func (a *application) schedule() {
 func (a *application) scheduleOne() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ctx.Err() != nil || a.running() || a.issuer.Token == "" || a.issuer.Email == "" {
+	if a.ctx.Err() != nil || a.running() || a.reloading || a.issuer.Token == "" || a.issuer.Email == "" {
 		return
 	}
 	now := time.Now()

@@ -32,6 +32,7 @@ type application struct {
 	ssh                  *deploy.Client
 	issuer               issuer.Client
 	dataDir, environment string
+	reloading            bool // protected by mu
 }
 
 func send(w http.ResponseWriter, status int, value any) {
@@ -78,9 +79,11 @@ func (a *application) register(mux *http.ServeMux, require func(http.Handler) ht
 		"POST /api/cloudflare/check":         a.checkCloudflare,
 		"POST /api/nodes":                    a.saveNode,
 		"POST /api/nodes/check":              a.checkNodeDraft,
+		"PUT /api/nodes/order":               a.reorderNodes,
 		"PUT /api/nodes/{id}":                a.saveNode,
 		"DELETE /api/nodes/{id}":             a.deleteNode,
 		"POST /api/nodes/{id}/check":         a.checkNode,
+		"POST /api/nodes/{id}/reload":        a.reloadNode,
 		"POST /api/certificates":             a.issue,
 		"PATCH /api/certificates/{id}":       a.policy,
 		"POST /api/certificates/{id}/renew":  a.renew,
@@ -138,6 +141,10 @@ func (a *application) idle(w http.ResponseWriter) bool {
 	}
 	if a.running() {
 		fail(w, 409, "有证书任务正在运行，请稍后重试")
+		return false
+	}
+	if a.reloading {
+		fail(w, 409, "正在重载 Nginx，请稍后重试")
 		return false
 	}
 	return true
@@ -258,6 +265,54 @@ func nodeIndex(s state, id string) int {
 
 func (n node) endpoint() deploy.Node {
 	return deploy.Node{Host: n.Host, Port: n.Port, Username: n.Username, Directory: n.Directory, Mode: n.Mode, Fingerprint: n.Fingerprint}
+}
+
+func (a *application) reorderNodes(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		IDs []string `json:"ids"`
+	}
+	if !read(w, r, &input) {
+		return
+	}
+	if input.IDs == nil {
+		fail(w, 400, "请提供节点顺序")
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ctx.Err() != nil {
+		fail(w, 503, "服务正在关闭")
+		return
+	}
+	const staleMessage = "节点清单已变更，请刷新后重新排序"
+	if len(input.IDs) != len(a.state.Nodes) {
+		fail(w, 409, staleMessage)
+		return
+	}
+	positions := make(map[string]int, len(a.state.Nodes))
+	for index, n := range a.state.Nodes {
+		positions[n.ID] = index
+	}
+	order := make([]int, len(input.IDs))
+	for index, id := range input.IDs {
+		position, found := positions[id]
+		if !found {
+			fail(w, 409, staleMessage)
+			return
+		}
+		order[index] = position
+		delete(positions, id)
+	}
+	if a.update(w, func(s *state) {
+		sorted := make([]node, len(order))
+		for index, position := range order {
+			sorted[index] = s.Nodes[position]
+		}
+		s.Nodes = sorted
+	}) {
+		ok(w)
+	}
 }
 
 func (a *application) saveNode(w http.ResponseWriter, r *http.Request) {
@@ -384,6 +439,44 @@ func (a *application) checkNode(w http.ResponseWriter, r *http.Request) {
 	if a.update(w, func(s *state) { s.Nodes[index].Check = &probe }) {
 		send(w, 200, probe)
 	}
+}
+
+func (a *application) reloadNode(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	if !a.idle(w) {
+		a.mu.Unlock()
+		return
+	}
+	index := nodeIndex(a.state, r.PathValue("id"))
+	if index < 0 {
+		a.mu.Unlock()
+		fail(w, 404, "节点不存在")
+		return
+	}
+	n := a.state.Nodes[index]
+	if !n.Enabled || n.Mode != "nginx" {
+		a.mu.Unlock()
+		fail(w, 422, "仅可重载已启用且配置了 Nginx 重载的节点")
+		return
+	}
+	a.reloading = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.reloading = false
+		a.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
+	result := nodeCheck{OK: true, Message: "Nginx 配置检查通过，已重载"}
+	if err := a.ssh.ReloadNginx(ctx, n.endpoint()); err != nil {
+		result.OK, result.Message = false, err.Error()
+	}
+	result.At = time.Now()
+	send(w, 200, result)
 }
 
 func certificateIndex(s state, id string) int {

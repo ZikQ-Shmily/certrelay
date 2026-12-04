@@ -78,6 +78,10 @@ deploy ALL=(root) NOPASSWD: /usr/local/sbin/certrelay-nginx check, /usr/local/sb
 
 助手脚本调用 `/usr/sbin/nginx` 和 `/usr/bin/systemctl`。路径不同的系统可由管理员调整脚本。分发先在目标目录内暂存并校验证书和私钥，再更新目标文件。Nginx 检测或重载失败时尝试恢复旧文件。删除节点只解除以后的分发绑定，保留历史记录和节点磁盘中的证书文件。
 
+节点管理中的「一键检测连接」会检查所有启用节点。「一键批量重载 Nginx」会依次对启用且部署方式为「写入后重载 Nginx」的节点执行配置检查，检查通过后重载服务。两项操作均在节点管理页显示逐台结果。
+
+拖动节点名称旁的手柄可调整列表顺序。使用键盘时，聚焦手柄后按上下方向键。顺序会自动保存。
+
 CertRelay 首次启动时自动生成管理机 SSH 密钥，私钥保存在 `certrelay-data` 数据卷的 `/data/deploy_ed25519`。在管理机的 Compose 目录查看文件权限和状态。
 
 ```sh
