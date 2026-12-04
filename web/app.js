@@ -25,6 +25,9 @@ let selectedCertificateID;
 let selectedVersionNumber;
 let editingNodeID;
 let removingNodeID;
+let nodeMaintenanceRunning = false;
+let savingNodeOrder = false;
+let nodeDrag;
 let issueTargets = new Set();
 
 function feedback(element, text = "", isError = false) {
@@ -72,9 +75,12 @@ function showLogin(message = "", isError = false) {
   passwordForm.reset();
   issueForm.reset();
   nodeForm.reset();
+  clearNodeDrag();
   for (const name of ["node-list", "cert-list", "target-options", "result-rows", "history-certificate", "history-version", "jobs"]) {
     get(name).replaceChildren();
   }
+  clearNodeMaintenanceResults();
+  feedback(get("node-feedback"));
   feedback(get("login-feedback"), message, isError);
 }
 
@@ -317,9 +323,20 @@ function nodeAvailable(node) {
 }
 
 function renderNodes() {
+  clearNodeDrag();
+  renderNodeToolbar();
   const rows = state.nodes.map((node) => {
     const card = cloneTemplate("node-template");
     const field = (name) => card.querySelector("[data-" + name + "]");
+    card.dataset.nodeId = node.id;
+    const drag = field("node-drag");
+    drag.setAttribute("aria-label", "调整「" + node.name + "」的顺序，可用上下方向键");
+    drag.disabled = state.nodes.length < 2;
+    drag.addEventListener("pointerdown", (event) => startNodeDrag(event, card));
+    drag.addEventListener("pointermove", updateNodeDrag);
+    drag.addEventListener("pointerup", finishNodeDrag);
+    drag.addEventListener("lostpointercapture", clearNodeDrag);
+    drag.addEventListener("keydown", (event) => moveNodeByKey(event, node.id));
     field("node-name").textContent = node.name;
     setBadge(field("node-enabled"), node.enabled ? "已启用" : "已停用", node.enabled ? "" : "warn");
     setBadge(field("node-tested"), node.check ? node.check.ok ? "连接可用" : "检测未通过" : "待检测",
@@ -344,6 +361,159 @@ function renderNodes() {
   renderList(get("node-list"), rows, "暂无节点。新增节点后即可配置 SSH 免密分发。");
 }
 
+function enabledNodes() {
+  return state.nodes.filter((node) => node.enabled);
+}
+
+function nginxNodes() {
+  return enabledNodes().filter((node) => node.mode === "nginx");
+}
+
+function renderNodeToolbar() {
+  const busy = nodeMaintenanceRunning || savingNodeOrder;
+  get("node-toolbar").hidden = !nodeForm.hidden;
+  get("node-check-all").disabled = busy || !enabledNodes().length;
+  get("node-reload-all").hidden = !nginxNodes().length;
+  get("node-reload-all").disabled = busy;
+  get("node-add").disabled = busy;
+  get("node-list").inert = busy;
+}
+
+function startNodeDrag(event, card) {
+  if (!event.isPrimary || event.button !== 0 || nodeDrag || nodeMaintenanceRunning || savingNodeOrder) return;
+  closeRemoval();
+  event.currentTarget.setPointerCapture(event.pointerId);
+  nodeDrag = { pointer: event.pointerId, startY: event.clientY, source: card };
+}
+
+function updateNodeDrag(event) {
+  if (event.pointerId !== nodeDrag?.pointer) return;
+  const drag = nodeDrag;
+  if (!drag.source.hasAttribute("data-dragging") && Math.abs(event.clientY - drag.startY) < 5) return;
+  drag.source.setAttribute("data-dragging", "");
+  if (event.clientY < 45) window.scrollBy(0, -12);
+  if (event.clientY > window.innerHeight - 45) window.scrollBy(0, 12);
+  const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-node-id]");
+  drag.target?.removeAttribute("data-drop-position");
+  drag.target = target !== drag.source ? target : undefined;
+  if (!drag.target) return;
+  const bounds = target.getBoundingClientRect();
+  drag.after = event.clientY >= bounds.top + bounds.height / 2;
+  target.dataset.dropPosition = drag.after ? "after" : "before";
+}
+
+function clearNodeDrag() {
+  nodeDrag?.source.removeAttribute("data-dragging");
+  nodeDrag?.target?.removeAttribute("data-drop-position");
+  nodeDrag = undefined;
+}
+
+function finishNodeDrag(event) {
+  if (event.pointerId !== nodeDrag?.pointer) return;
+  const { source, target, after } = nodeDrag;
+  clearNodeDrag();
+  if (target) moveNode(source.dataset.nodeId, target.dataset.nodeId, after);
+}
+
+function moveNodeByKey(event, id) {
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+  event.preventDefault();
+  const down = event.key === "ArrowDown";
+  const index = state.nodes.findIndex((node) => node.id === id);
+  const target = state.nodes[index + (down ? 1 : -1)];
+  if (target) moveNode(id, target.id, down);
+}
+
+async function moveNode(id, target, after) {
+  if (savingNodeOrder || nodeMaintenanceRunning) return;
+  const previous = state.nodes.map((node) => node.id);
+  const ids = previous.filter((nodeID) => nodeID !== id);
+  const position = ids.indexOf(target);
+  if (position < 0 || !previous.includes(id)) return;
+  ids.splice(position + (after ? 1 : 0), 0, id);
+  if (ids.every((nodeID, index) => nodeID === previous[index])) return;
+
+  const output = get("node-feedback");
+  await action(null, async () => {
+    savingNodeOrder = true;
+    closeRemoval();
+    renderNodeToolbar();
+    try {
+      feedback(output, "正在保存节点顺序…");
+      await request("/api/nodes/order", "PUT", { ids });
+      await refreshState();
+      feedback(output, "节点顺序已保存。");
+    } finally {
+      savingNodeOrder = false;
+      renderNodeToolbar();
+      if (authenticated && page === "nodes") {
+        const cards = Array.from(get("node-list").querySelectorAll("[data-node-id]"));
+        cards.find((card) => card.dataset.nodeId === id)?.querySelector("[data-node-drag]").focus({ preventScroll: true });
+      }
+    }
+  }, output);
+}
+
+function clearNodeMaintenanceResults() {
+  const list = get("node-maintenance-results");
+  list.replaceChildren();
+  list.hidden = true;
+}
+
+async function runNodeMaintenance(nodes, operation) {
+  if (nodeMaintenanceRunning || savingNodeOrder || !nodes.length) return;
+  clearNodeDrag();
+  const reload = operation === "reload";
+  const label = reload ? "Nginx 重载" : "连接检测";
+  const list = get("node-maintenance-results");
+  const output = get("node-feedback");
+  await action(null, async () => {
+    nodeMaintenanceRunning = true;
+    renderNodeToolbar();
+    closeRemoval();
+    try {
+      const entries = nodes.map((node) => {
+        const row = document.createElement("li");
+        const name = document.createElement("strong");
+        name.textContent = node.name;
+        const badge = makeBadge("等待处理");
+        const detail = document.createElement("span");
+        detail.className = "cr-meta";
+        row.append(name, badge, detail);
+        return { node, row, badge, detail };
+      });
+      list.replaceChildren(...entries.map((entry) => entry.row));
+      list.hidden = false;
+      feedback(output, "正在对 " + nodes.length + " 个节点执行" + label + "…");
+      let succeeded = 0;
+      const run = async ({ node, row, badge, detail }) => {
+        if (!list.contains(row)) return;
+        setBadge(badge, "进行中");
+        try {
+          const result = await request(nodePath(node.id) + "/" + operation, "POST", {});
+          if (result.ok) succeeded++;
+          setBadge(badge, result.ok ? "成功" : "失败", result.ok ? "ok" : "warn");
+          detail.textContent = result.message;
+        } catch (error) {
+          setBadge(badge, "失败", "warn");
+          detail.textContent = error.message;
+        }
+      };
+      const concurrency = reload ? 1 : 4;
+      for (let start = 0; start < entries.length && list.contains(entries[0].row); start += concurrency) {
+        await Promise.all(entries.slice(start, start + concurrency).map(run));
+      }
+      if (!list.contains(entries[0].row)) return;
+      const failed = nodes.length - succeeded;
+      feedback(output, label + "完成，" + succeeded + " 个成功，" + failed + " 个失败。", failed > 0);
+      if (!reload) await refreshState();
+    } finally {
+      nodeMaintenanceRunning = false;
+      renderNodeToolbar();
+    }
+  }, output);
+}
+
 function nodePayload(node) {
   return Object.fromEntries(nodeFields.map((field) => [field, node[field]]));
 }
@@ -359,9 +529,11 @@ function openNodeEditor(id) {
     }
   }
   get("node-title").textContent = node ? "编辑节点" : "新增节点";
-  get("node-add").hidden = true;
   get("node-list").hidden = true;
   nodeForm.hidden = false;
+  renderNodeToolbar();
+  clearNodeMaintenanceResults();
+  feedback(get("node-feedback"));
   get("ssh-public-key").textContent = state.sshPublicKey || "管理机公钥尚未配置";
   get("copy-ssh").disabled = !state.sshPublicKey || !navigator.clipboard;
   feedback(get("node-check"), node?.check?.message, node?.check?.ok === false);
@@ -370,9 +542,9 @@ function openNodeEditor(id) {
 
 function closeNodeEditor() {
   editingNodeID = undefined;
-  get("node-add").hidden = false;
   get("node-list").hidden = false;
   nodeForm.hidden = true;
+  renderNodeToolbar();
   get("node-title").textContent = "节点管理";
   closeRemoval();
 }
@@ -613,6 +785,8 @@ issueForm.addEventListener("submit", (event) => {
 });
 
 get("node-add").addEventListener("click", () => openNodeEditor());
+get("node-check-all").addEventListener("click", () => runNodeMaintenance(enabledNodes(), "check"));
+get("node-reload-all").addEventListener("click", () => runNodeMaintenance(nginxNodes(), "reload"));
 get("node-cancel").addEventListener("click", () => {
   closeNodeEditor();
   renderNodes();

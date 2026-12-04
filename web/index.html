@@ -208,7 +208,11 @@
   <section class="cr-page" data-page="nodes" aria-labelledby="cr-node-title" hidden>
     <div class="cr-title">
       <h2 id="cr-node-title">节点管理</h2>
-      <button type="button" class="cr-primary" id="cr-node-add">新增节点</button>
+      <div class="cr-node-buttons" id="cr-node-toolbar">
+        <button type="button" class="cr-secondary" id="cr-node-check-all" disabled>一键检测连接</button>
+        <button type="button" class="cr-secondary" id="cr-node-reload-all" hidden>一键批量重载 Nginx</button>
+        <button type="button" class="cr-primary" id="cr-node-add">新增节点</button>
+      </div>
     </div>
     <p class="cr-meta" id="cr-node-feedback" role="status" hidden></p>
     <div id="cr-node-removal" class="cr-panel cr-removal" hidden>
@@ -219,11 +223,15 @@
         <button type="button" class="cr-danger" id="cr-node-confirm">确认删除</button>
       </div>
     </div>
+    <ul class="cr-node-maintenance-results" id="cr-node-maintenance-results" aria-label="批量操作结果" hidden></ul>
     <div class="cr-cert-list" id="cr-node-list"></div>
     <template id="cr-node-template">
       <article class="cr-panel cr-managed-node">
         <div class="cr-node-heading">
-          <h3 data-node-name></h3>
+          <div class="cr-node-identity">
+            <button type="button" class="cr-node-drag" data-node-drag title="拖动排序，也可用上下方向键调整"><span aria-hidden="true">⠿</span></button>
+            <h3 data-node-name></h3>
+          </div>
           <div class="cr-node-badges">
             <span class="cr-status" data-node-enabled></span>
             <span class="cr-status" data-node-tested></span>

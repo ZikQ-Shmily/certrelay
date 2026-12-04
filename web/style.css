@@ -120,8 +120,17 @@
   #certrelay-preview .cr-node-wide { grid-column: 1 / -1; }
   #certrelay-preview :is(.cr-node-heading, .cr-node-card-footer, .cr-node-badges, .cr-node-buttons) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 9px; }
   #certrelay-preview :is(.cr-node-heading, .cr-node-card-footer) { justify-content: space-between; }
+  #certrelay-preview .cr-node-identity { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #certrelay-preview .cr-node-drag { display: grid; place-items: center; flex: 0 0 auto; width: 32px; height: 32px; padding: 0; border: 1px solid var(--cr-line); border-radius: 8px; background: var(--cr-surface); color: var(--cr-accent); font-size: 20px; cursor: grab; touch-action: none; user-select: none; }
+  #certrelay-preview .cr-node-drag:hover { background: var(--cr-accent-soft); }
+  #certrelay-preview .cr-node-drag:active { cursor: grabbing; }
+  #certrelay-preview .cr-managed-node[data-dragging] { opacity: .55; }
+  #certrelay-preview .cr-managed-node[data-drop-position="before"] { box-shadow: 0 -3px var(--cr-accent); }
+  #certrelay-preview .cr-managed-node[data-drop-position="after"] { box-shadow: 0 3px var(--cr-accent); }
   #certrelay-preview .cr-node-heading h3, #certrelay-preview #cr-node-feedback { overflow-wrap: anywhere; }
   #certrelay-preview .cr-node-card-footer { padding-top: 8px; border-top: 1px solid var(--cr-line); }
+  #certrelay-preview .cr-node-maintenance-results { display: grid; gap: 0; padding: 0; margin: 0 0 10px; list-style: none; }
+  #certrelay-preview .cr-node-maintenance-results li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; padding: 6px 0; border-bottom: 1px solid var(--cr-line); overflow-wrap: anywhere; }
   #certrelay-preview .cr-node-form-footer { display: grid; gap: 9px; margin-top: 15px; }
   #certrelay-preview .cr-node-form-footer .cr-node-buttons { justify-content: flex-end; }
   #certrelay-preview #cr-node-check { margin: 0; overflow-wrap: anywhere; }
@@ -204,6 +213,7 @@
   @media (pointer: coarse) {
     #certrelay-preview :is(.cr-nav button, .cr-primary, .cr-secondary, .cr-danger, .cr-text-button, .cr-toggle, .cr-segments label, .cr-node-row) { min-height: 44px; }
     #certrelay-preview .cr-field :is(input, select) { font-size: 16px; }
+    #certrelay-preview .cr-node-drag { width: 44px; height: 44px; }
   }
 
 :root {
