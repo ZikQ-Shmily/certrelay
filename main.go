@@ -21,7 +21,7 @@ import (
 	"certrelay/internal/issuer"
 )
 
-//go:embed web/index.html web/style.css web/app.js
+//go:embed web/index.html web/style.css web/app.js web/favicon.ico
 var assets embed.FS
 
 func envDefault(name, fallback string) string {
@@ -103,6 +103,7 @@ func run() error {
 	mux.Handle("GET /{$}", http.FileServerFS(web))
 	mux.Handle("GET /style.css", http.FileServerFS(web))
 	mux.Handle("GET /app.js", http.FileServerFS(web))
+	mux.Handle("GET /favicon.ico", http.FileServerFS(web))
 	server := &http.Server{
 		Addr: envDefault("CERTRELAY_ADDR", ":8080"), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 20 * time.Second, WriteTimeout: 65 * time.Second, IdleTimeout: 75 * time.Second,
